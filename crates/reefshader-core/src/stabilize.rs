@@ -22,33 +22,60 @@ pub struct Stabilizer {
 }
 
 impl Stabilizer {
-    pub fn new(config: &GyroflowConfig, force_cpu: bool) -> Self {
+    pub fn new(config: &GyroflowConfig, force_cpu: bool) -> Result<Self> {
         if !force_cpu {
             GYROFLOW_GPU_INIT.call_once(|| {
                 if let Some((api, device)) = gyroflow_core::gpu::initialize_contexts() {
                     log::info!("Initialized Gyroflow GPU backend: {api} ({device})");
                     GYROFLOW_GPU_AVAILABLE.store(true, Ordering::SeqCst);
-                } else {
-                    log::warn!("Gyroflow GPU initialization unavailable; falling back to CPU");
                 }
             });
+            if !GYROFLOW_GPU_AVAILABLE.load(Ordering::SeqCst) {
+                return Err(ReefShaderError::Message(
+                    "Failed to initialize Gyroflow GPU backend; pass --cpu to run on CPU"
+                        .to_string(),
+                ));
+            }
         }
 
         let manager = StabilizationManager::default();
-        if force_cpu || !GYROFLOW_GPU_AVAILABLE.load(Ordering::SeqCst) {
+        if force_cpu {
             manager.set_device(-1);
         }
 
-        Self::apply_config(&manager, config);
-        Self { manager }
+        Self::apply_config(&manager, config)?;
+        Ok(Self { manager })
     }
 
-    fn apply_config(manager: &StabilizationManager, config: &GyroflowConfig) {
+    fn apply_config(manager: &StabilizationManager, config: &GyroflowConfig) -> Result<()> {
         let refraction = if config.underwater {
+            if !config.light_refraction_coefficient.is_finite()
+                || config.light_refraction_coefficient <= 0.0
+            {
+                return Err(ReefShaderError::Message(format!(
+                    "light_refraction_coefficient must be positive and finite, got {}",
+                    config.light_refraction_coefficient
+                )));
+            }
             config.light_refraction_coefficient
         } else {
             1.0
         };
+
+        if !config.smoothness.is_finite() || !(0.0..=1.0).contains(&config.smoothness) {
+            return Err(ReefShaderError::Message(format!(
+                "gyroflow.smoothness must be in [0.0, 1.0], got {}",
+                config.smoothness
+            )));
+        }
+
+        if let Some(lock_percent) = config.horizon_lock {
+            if !lock_percent.is_finite() || !(0.0..=100.0).contains(&lock_percent) {
+                return Err(ReefShaderError::Message(format!(
+                    "gyroflow.horizon_lock must be in [0.0, 100.0], got {lock_percent}"
+                )));
+            }
+        }
 
         {
             let mut params = manager.params.write();
@@ -68,10 +95,11 @@ impl Stabilizer {
         manager.set_smoothing_param("smoothness", config.smoothness);
 
         if let Some(lock_percent) = config.horizon_lock {
-            let clamped = lock_percent.clamp(0.0, 100.0);
-            manager.set_horizon_lock(clamped, 0.0, false, 0.0, false, 0.0, 500.0, 1.0, 0.0);
+            manager.set_horizon_lock(lock_percent, 0.0, false, 0.0, false, 0.0, 500.0, 1.0, 0.0);
             manager.set_use_gravity_vectors(true);
         }
+
+        Ok(())
     }
 
     /// Loads IMU telemetry and lens profile for `video_path`, configures input/output sizes,
@@ -88,6 +116,28 @@ impl Stabilizer {
         out_size: (usize, usize),
         config: &GyroflowConfig,
     ) -> Result<()> {
+        if !duration_ms.is_finite() || duration_ms <= 0.0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid video duration for stabilization: {duration_ms} ms"
+            )));
+        }
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid video frame rate for stabilization: {fps} fps"
+            )));
+        }
+        if frame_count == 0 {
+            return Err(ReefShaderError::Message(
+                "Invalid video frame count for stabilization: 0".to_string(),
+            ));
+        }
+        if src_size.0 == 0 || src_size.1 == 0 || out_size.0 == 0 || out_size.1 == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid dimensions for stabilization: src={}x{}, out={}x{}",
+                src_size.0, src_size.1, out_size.0, out_size.1
+            )));
+        }
+
         self.manager
             .init_from_video_data(duration_ms, fps, frame_count, src_size);
         self.manager.set_output_size(out_size.0, out_size.1);
@@ -118,7 +168,7 @@ impl Stabilizer {
         }
 
         // Re-apply user config after init_from_video_data / lens loading so nothing is overwritten.
-        Self::apply_config(&self.manager, config);
+        Self::apply_config(&self.manager, config)?;
         self.manager.recompute_blocking();
 
         Ok(())
@@ -191,6 +241,11 @@ impl Stabilizer {
     ) -> Result<()> {
         let (src_w, src_h) = (src_size.0 as usize, src_size.1 as usize);
         let (dst_w, dst_h) = (dst_size.0 as usize, dst_size.1 as usize);
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid frame dimensions for stabilization: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
 
         let expected_src = src_w * src_h * 4;
         if src.len() != expected_src {
@@ -276,7 +331,7 @@ mod tests {
         let meta = probe_video(&path).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true);
+        let stab = Stabilizer::new(&cfg, true).unwrap();
         stab.prepare(
             &path,
             meta.duration_ms,
@@ -302,7 +357,7 @@ mod tests {
         let meta = probe_video(&path).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true);
+        let stab = Stabilizer::new(&cfg, true).unwrap();
         stab.prepare(
             &path,
             meta.duration_ms,
@@ -358,7 +413,7 @@ mod tests {
         let meta = probe_video(&no_imu).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true);
+        let stab = Stabilizer::new(&cfg, true).unwrap();
         let err = stab
             .prepare(
                 &no_imu,

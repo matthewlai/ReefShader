@@ -1,0 +1,1 @@
+* Do not introduce defaults and fallbacks for missing expected values. Prefer failing early and avoid silent failures.

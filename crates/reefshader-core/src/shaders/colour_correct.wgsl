@@ -42,7 +42,7 @@ fn histogram_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let win = max(params.downsample_win, 1u);
+    let win = params.downsample_win;
     let base_x = gid.x * win;
     let base_y = gid.y * win;
 

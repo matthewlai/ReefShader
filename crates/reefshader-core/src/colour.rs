@@ -66,30 +66,26 @@ enum PipelineBackend {
 }
 
 impl ColourPipeline {
-    pub fn new(force_cpu: bool) -> Self {
+    pub fn new(force_cpu: bool) -> Result<Self> {
         if force_cpu {
             log::info!("Using CPU colour pipeline (--cpu requested)");
-            return Self {
+            return Ok(Self {
                 backend: PipelineBackend::Cpu,
                 state: ColourState::default(),
-            };
+            });
         }
 
-        match GpuContext::new().and_then(GpuColourEngine::new) {
-            Ok(engine) => Self {
-                backend: PipelineBackend::Gpu(engine),
-                state: ColourState::default(),
-            },
-            Err(err) => {
-                log::warn!(
-                    "Falling back to CPU colour pipeline (wgpu unavailable: {err})"
-                );
-                Self {
-                    backend: PipelineBackend::Cpu,
-                    state: ColourState::default(),
-                }
-            }
-        }
+        let engine = GpuContext::new()
+            .and_then(GpuColourEngine::new)
+            .map_err(|err| {
+                ReefShaderError::Message(format!(
+                    "Failed to initialize wgpu GPU colour pipeline ({err}); pass --cpu to run on CPU"
+                ))
+            })?;
+        Ok(Self {
+            backend: PipelineBackend::Gpu(engine),
+            state: ColourState::default(),
+        })
     }
 
     pub fn backend(&self) -> ColourBackend {
@@ -122,7 +118,9 @@ impl ColourPipeline {
             )));
         }
         if width == 0 || height == 0 {
-            return Ok(());
+            return Err(ReefShaderError::Message(format!(
+                "Invalid image dimensions for colour processing: {width}x{height}"
+            )));
         }
 
         match &mut self.backend {
@@ -130,26 +128,34 @@ impl ColourPipeline {
                 engine.process_rgba16(pixels, width, height, config, &mut self.state)
             }
             PipelineBackend::Cpu => {
-                process_rgba16_cpu(pixels, width, height, config, &mut self.state);
-                Ok(())
+                process_rgba16_cpu(pixels, width, height, config, &mut self.state)
             }
         }
     }
 }
 
-fn quantile_from_hist(hist: &[u32], total: u32, q: f32) -> f32 {
+fn quantile_from_hist(hist: &[u32], total: u32, q: f32) -> Result<f32> {
     if total == 0 {
-        return 0.0;
+        return Err(ReefShaderError::Message(
+            "Cannot compute quantile from empty histogram".to_string(),
+        ));
     }
-    let target = ((total as f64 - 1.0) * f64::from(q.clamp(0.0, 1.0))).round() as u32;
+    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+        return Err(ReefShaderError::Message(format!(
+            "Quantile must be within [0.0, 1.0], got {q}"
+        )));
+    }
+    let target = ((total as f64 - 1.0) * f64::from(q)).round() as u32;
     let mut cumulative = 0u32;
     for (bin, &count) in hist.iter().enumerate() {
         cumulative = cumulative.saturating_add(count);
         if cumulative > target {
-            return bin as f32 / (HIST_BINS - 1) as f32;
+            return Ok(bin as f32 / (HIST_BINS - 1) as f32);
         }
     }
-    1.0
+    Err(ReefShaderError::Message(format!(
+        "Histogram total mismatch: expected {total} samples, counted {cumulative}"
+    )))
 }
 
 fn compute_mins_and_gains(
@@ -157,17 +163,39 @@ fn compute_mins_and_gains(
     total_samples: u32,
     cfg: &ColourNormConfig,
     state: &mut ColourState,
-) -> ([f32; 3], [f32; 3]) {
+) -> Result<([f32; 3], [f32; 3])> {
+    if !cfg.temporal_smoothing.is_finite() || !(0.0..1.0).contains(&cfg.temporal_smoothing) {
+        return Err(ReefShaderError::Message(format!(
+            "temporal_smoothing must be in [0.0, 1.0), got {}",
+            cfg.temporal_smoothing
+        )));
+    }
+    if !cfg.blackpoint.is_finite()
+        || !cfg.whitepoint.is_finite()
+        || cfg.whitepoint <= cfg.blackpoint
+    {
+        return Err(ReefShaderError::Message(format!(
+            "whitepoint ({}) must be greater than blackpoint ({})",
+            cfg.whitepoint, cfg.blackpoint
+        )));
+    }
+    if !cfg.max_gain.is_finite() || cfg.max_gain <= 0.0 {
+        return Err(ReefShaderError::Message(format!(
+            "max_gain must be positive and finite, got {}",
+            cfg.max_gain
+        )));
+    }
+
     let mut curr_mins = [0.0f32; 3];
     let mut curr_maxs = [1.0f32; 3];
 
     for c in 0..3 {
         let channel_hist = &hist[c * HIST_BINS..(c + 1) * HIST_BINS];
-        curr_mins[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_low);
-        curr_maxs[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_high);
+        curr_mins[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_low)?;
+        curr_maxs[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_high)?;
     }
 
-    let smoothing = cfg.temporal_smoothing.clamp(0.0, 0.9999);
+    let smoothing = cfg.temporal_smoothing;
     let alpha = 1.0 - smoothing;
     if let (Some(prev_mins), Some(prev_maxs)) = (state.prev_mins, state.prev_maxs) {
         for c in 0..3 {
@@ -178,14 +206,14 @@ fn compute_mins_and_gains(
     state.prev_mins = Some(curr_mins);
     state.prev_maxs = Some(curr_maxs);
 
-    let span = (cfg.whitepoint - cfg.blackpoint).max(0.0);
+    let span = cfg.whitepoint - cfg.blackpoint;
     let mut gains = [1.0f32; 3];
     for c in 0..3 {
         let range = (curr_maxs[c] - curr_mins[c]).max(1e-6);
         gains[c] = (span / range).min(cfg.max_gain);
     }
 
-    (curr_mins, gains)
+    Ok((curr_mins, gains))
 }
 
 pub fn process_rgba16_cpu(
@@ -194,13 +222,18 @@ pub fn process_rgba16_cpu(
     height: u32,
     config: &ProcessingConfig,
     state: &mut ColourState,
-) {
+) -> Result<()> {
     let w = width as usize;
     let h = height as usize;
     let norm = &config.colour_norm;
 
     let (mins, gains) = if norm.enabled {
-        let win = norm.downsample_win.max(1) as usize;
+        if norm.downsample_win == 0 {
+            return Err(ReefShaderError::Message(
+                "colour_norm.downsample_win must be greater than 0".to_string(),
+            ));
+        }
+        let win = norm.downsample_win as usize;
         let ds_w = w.div_ceil(win);
         let ds_h = h.div_ceil(win);
         let mut hist = [0u32; HIST_LEN];
@@ -231,7 +264,7 @@ pub fn process_rgba16_cpu(
             }
         }
 
-        compute_mins_and_gains(&hist, (ds_w * ds_h) as u32, norm, state)
+        compute_mins_and_gains(&hist, (ds_w * ds_h) as u32, norm, state)?
     } else {
         ([0.0; 3], [1.0; 3])
     };
@@ -263,6 +296,8 @@ pub fn process_rgba16_cpu(
             }
         }
     }
+
+    Ok(())
 }
 
 struct GpuBuffers {
@@ -484,10 +519,13 @@ impl GpuColourEngine {
                 ready_cb.store(true, std::sync::atomic::Ordering::Release);
             }
         });
-        let _ = self.ctx.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
+        self.ctx
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|e| ReefShaderError::Message(format!("GPU device poll failed: {e}")))?;
         if !ready.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ReefShaderError::Message(
                 "Failed to map GPU staging buffer".to_string(),
@@ -512,7 +550,16 @@ impl GpuColourEngine {
         config: &ProcessingConfig,
         state: &mut ColourState,
     ) -> Result<()> {
-        let win = config.colour_norm.downsample_win.max(1);
+        if config.colour_norm.enabled && config.colour_norm.downsample_win == 0 {
+            return Err(ReefShaderError::Message(
+                "colour_norm.downsample_win must be greater than 0".to_string(),
+            ));
+        }
+        let win = if config.colour_norm.enabled {
+            config.colour_norm.downsample_win
+        } else {
+            1
+        };
         let ds_width = width.div_ceil(win);
         let ds_height = height.div_ceil(win);
 
@@ -572,7 +619,7 @@ impl GpuColourEngine {
             let mut hist = [0u32; HIST_LEN];
             self.read_buffer(&bufs.hist_staging, &mut hist)?;
             let (mins, gains) =
-                compute_mins_and_gains(&hist, ds_width * ds_height, &config.colour_norm, state);
+                compute_mins_and_gains(&hist, ds_width * ds_height, &config.colour_norm, state)?;
             params.mins = [mins[0], mins[1], mins[2], 0.0];
             params.gains = [gains[0], gains[1], gains[2], 1.0];
         }
@@ -638,7 +685,7 @@ mod tests {
         cfg.output.side_by_side = true;
         cfg.colour_norm.downsample_win = 1;
 
-        let mut pipeline = ColourPipeline::new(true);
+        let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
         // Left half should be stretched: red gain is clamped at max_gain (10.0), boosting red.
@@ -664,13 +711,13 @@ mod tests {
         hist1[1000] = 10;
         hist1[HIST_BINS + 100] = 20;
         hist1[2 * HIST_BINS + 100] = 20;
-        let (mins1, _) = compute_mins_and_gains(&hist1, 20, &cfg, &mut state);
+        let (mins1, _) = compute_mins_and_gains(&hist1, 20, &cfg, &mut state).unwrap();
 
         let mut hist2 = [0u32; HIST_LEN];
         hist2[2000] = 20;
         hist2[HIST_BINS + 2000] = 20;
         hist2[2 * HIST_BINS + 2000] = 20;
-        let (mins2, _) = compute_mins_and_gains(&hist2, 20, &cfg, &mut state);
+        let (mins2, _) = compute_mins_and_gains(&hist2, 20, &cfg, &mut state).unwrap();
 
         assert!(mins2[0] > mins1[0]);
         assert!(mins2[0] < (2000.0 / 4095.0));

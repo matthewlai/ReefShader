@@ -33,6 +33,24 @@ pub fn init_ffmpeg() -> Result<()> {
 }
 
 #[cfg(feature = "ffmpeg")]
+fn stream_frame_rate(
+    stream: &ffmpeg_next::Stream,
+    path: &Path,
+) -> Result<ffmpeg_next::Rational> {
+    let rate = stream.avg_frame_rate();
+    if rate.numerator() > 0 && rate.denominator() > 0 {
+        Ok(rate)
+    } else {
+        Err(ReefShaderError::Message(format!(
+            "Could not determine valid frame rate for {} (got {}/{})",
+            path.display(),
+            rate.numerator(),
+            rate.denominator()
+        )))
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     let ictx = ffmpeg_next::format::input(path)?;
     let stream = ictx
@@ -42,26 +60,41 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
             ReefShaderError::Message(format!("No video stream found in {}", path.display()))
         })?;
 
-    let rate = stream.avg_frame_rate();
-    let fps = if rate.denominator() != 0 && rate.numerator() != 0 {
-        f64::from(rate.numerator()) / f64::from(rate.denominator())
-    } else {
-        30.0
-    };
+    let rate = stream_frame_rate(&stream, path)?;
+    let fps = f64::from(rate.numerator()) / f64::from(rate.denominator());
 
     let codec_params = stream.parameters();
     let decoder = ffmpeg_next::codec::context::Context::from_parameters(codec_params)?;
     let video = decoder.decoder().video()?;
+    if video.width() == 0 || video.height() == 0 {
+        return Err(ReefShaderError::Message(format!(
+            "Invalid video dimensions {}x{} in {}",
+            video.width(),
+            video.height(),
+            path.display()
+        )));
+    }
 
-    let duration_secs = if ictx.duration() > 0 {
-        ictx.duration() as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE)
-    } else {
-        0.0
-    };
+    let raw_duration = ictx.duration();
+    if raw_duration <= 0 {
+        return Err(ReefShaderError::Message(format!(
+            "Could not determine valid duration for {}",
+            path.display()
+        )));
+    }
+    let duration_secs = raw_duration as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE);
+
     let frame_count = if stream.frames() > 0 {
         stream.frames() as usize
     } else {
-        (duration_secs * fps).round() as usize
+        let estimated = (duration_secs * fps).round() as usize;
+        if estimated == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Could not determine valid frame count for {}",
+                path.display()
+            )));
+        }
+        estimated
     };
 
     Ok(VideoMetadata {
@@ -73,22 +106,42 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     })
 }
 
-pub fn compute_output_dimensions(src_w: u32, src_h: u32, config: &ProcessingConfig) -> (u32, u32) {
+pub fn compute_output_dimensions(
+    src_w: u32,
+    src_h: u32,
+    config: &ProcessingConfig,
+) -> Result<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return Err(ReefShaderError::Message(format!(
+            "Invalid source video dimensions: {src_w}x{src_h}"
+        )));
+    }
     let (w, h) = if config.scaling.enabled {
-        if let Some(target_w) = config.scaling.width.filter(|&w| w > 0) {
-            let ratio = f64::from(target_w) / f64::from(src_w.max(1));
-            let target_h = (f64::from(src_h) * ratio).round() as u32;
-            (target_w, target_h)
-        } else {
-            (src_w, src_h)
+        let target_w = config.scaling.width.ok_or_else(|| {
+            ReefShaderError::Message(
+                "Scaling is enabled but no target width was specified".to_string(),
+            )
+        })?;
+        if target_w == 0 {
+            return Err(ReefShaderError::Message(
+                "Scaling target width must be greater than 0".to_string(),
+            ));
         }
+        let ratio = f64::from(target_w) / f64::from(src_w);
+        let target_h = (f64::from(src_h) * ratio).round() as u32;
+        if target_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Computed output height is 0 for source {src_w}x{src_h} scaled to width {target_w}"
+            )));
+        }
+        (target_w, target_h)
     } else {
         (src_w, src_h)
     };
     // YUV420P requires even dimensions.
-    let even_w = ((w.max(2)) + 1) & !1;
-    let even_h = ((h.max(2)) + 1) & !1;
-    (even_w, even_h)
+    let even_w = (w + 1) & !1;
+    let even_h = (h + 1) & !1;
+    Ok((even_w, even_h))
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -101,6 +154,17 @@ fn open_video_encoder(
     bitrate_mbps: u32,
     global_header: bool,
 ) -> Result<(String, ffmpeg_next::encoder::Video)> {
+    if width == 0 || height == 0 {
+        return Err(ReefShaderError::Message(format!(
+            "Invalid encoder dimensions: {width}x{height}"
+        )));
+    }
+    if bitrate_mbps == 0 {
+        return Err(ReefShaderError::Message(
+            "Target bitrate must be greater than 0 Mbps".to_string(),
+        ));
+    }
+
     let candidates: Vec<&str> = if let Some(name) = requested {
         vec![name]
     } else if cfg!(target_os = "macos") {
@@ -245,15 +309,18 @@ pub fn transcode_video(
     let mut ist_time_bases: Vec<Rational> = vec![Rational(0, 1); ictx.nb_streams() as usize];
     let mut ost_time_bases: Vec<Rational> = Vec::new();
 
-    let mut decoder: Option<ffmpeg_next::decoder::Video> = None;
-    let mut encoder: Option<ffmpeg_next::encoder::Video> = None;
-    let mut encoder_name = String::new();
-    let mut out_video_idx: usize = 0;
-    let mut in_video_tb = Rational(1, 30);
-    let mut enc_time_base = Rational(1, 30);
-    let mut fps_f64 = 30.0f64;
-    let mut out_w = 0u32;
-    let mut out_h = 0u32;
+    struct VideoStreamState {
+        decoder: ffmpeg_next::decoder::Video,
+        encoder: ffmpeg_next::encoder::Video,
+        encoder_name: String,
+        out_video_idx: usize,
+        in_video_tb: Rational,
+        enc_time_base: Rational,
+        out_w: u32,
+        out_h: u32,
+    }
+
+    let mut video_state: Option<VideoStreamState> = None;
 
     let mut ost_index = 0usize;
     for (ist_idx, ist) in ictx.streams().enumerate() {
@@ -264,19 +331,11 @@ pub fn transcode_video(
             let dec = codec::context::Context::from_parameters(ist.parameters())?
                 .decoder()
                 .video()?;
-            let (tw, th) = compute_output_dimensions(dec.width(), dec.height(), config);
-            out_w = tw;
-            out_h = th;
+            let (out_w, out_h) = compute_output_dimensions(dec.width(), dec.height(), config)?;
 
-            let avg_rate = ist.avg_frame_rate();
-            let fps_rational = if avg_rate.numerator() > 0 && avg_rate.denominator() > 0 {
-                avg_rate
-            } else {
-                Rational(30, 1)
-            };
-            enc_time_base = fps_rational.invert();
-            fps_f64 = f64::from(fps_rational.numerator()) / f64::from(fps_rational.denominator());
-            in_video_tb = ist.time_base();
+            let fps_rational = stream_frame_rate(&ist, input)?;
+            let enc_time_base = fps_rational.invert();
+            let in_video_tb = ist.time_base();
 
             let (name, opened_enc) = open_video_encoder(
                 config.encode.codec.as_deref(),
@@ -297,11 +356,18 @@ pub fn transcode_video(
             }
 
             stream_mapping[ist_idx] = ost_index as isize;
-            out_video_idx = ost_index;
+            let out_video_idx = ost_index;
             ost_index += 1;
-            decoder = Some(dec);
-            encoder = Some(opened_enc);
-            encoder_name = name;
+            video_state = Some(VideoStreamState {
+                decoder: dec,
+                encoder: opened_enc,
+                encoder_name: name,
+                out_video_idx,
+                in_video_tb,
+                enc_time_base,
+                out_w,
+                out_h,
+            });
         } else if medium == media::Type::Audio {
             let mut ost = octx.add_stream(encoder::find(codec::Id::None))?;
             ost.set_parameters(ist.parameters());
@@ -313,16 +379,28 @@ pub fn transcode_video(
         }
     }
 
-    let mut decoder = decoder.expect("video decoder initialized");
-    let mut encoder = encoder.expect("video encoder initialized");
+    let VideoStreamState {
+        mut decoder,
+        mut encoder,
+        encoder_name,
+        out_video_idx,
+        in_video_tb,
+        enc_time_base,
+        out_w,
+        out_h,
+    } = video_state.ok_or_else(|| {
+        ReefShaderError::Message(format!(
+            "Failed to initialize video stream for {}",
+            input.display()
+        ))
+    })?;
 
     octx.set_metadata(ictx.metadata().to_owned());
-    let ext = output
+    let is_mp4_family = output
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "mp4" || ext == "mov" || ext == "m4v" {
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"));
+    if is_mp4_family {
         let mut mux_opts = ffmpeg_next::Dictionary::new();
         mux_opts.set("movflags", "faststart");
         octx.write_header_with(mux_opts)?;
@@ -390,6 +468,13 @@ pub fn transcode_video(
             let src_w = decoded.width();
             let src_h = decoded.height();
 
+            let src_ts = decoded.timestamp().ok_or_else(|| {
+                ReefShaderError::Message(format!(
+                    "Decoded video frame {frames_processed} in {} has no timestamp",
+                    input.display()
+                ))
+            })?;
+
             if let Some(stab) = stabilizer {
                 if to_rgba_src != Some((src_fmt, src_w, src_h)) {
                     to_rgba_scaler = Some(scaling::Context::get(
@@ -413,16 +498,14 @@ pub fn transcode_video(
                     .run(&decoded, src_frame)?;
                 copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
 
-                let frame_ts_us = decoded
-                    .timestamp()
-                    .map(|ts| {
-                        let us = ts.rescale(in_video_tb, Rational(1, 1_000_000));
-                        let base = *first_pts_us.get_or_insert(us);
-                        (us - base).max(0)
-                    })
-                    .unwrap_or_else(|| {
-                        ((frames_processed as f64 / fps_f64) * 1_000_000.0).round() as i64
-                    });
+                let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                let base = *first_pts_us.get_or_insert(us);
+                if us < base {
+                    return Err(ReefShaderError::Message(format!(
+                        "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
+                    )));
+                }
+                let frame_ts_us = us - base;
 
                 stab.stabilize_rgba16(
                     frame_ts_us,
@@ -486,10 +569,7 @@ pub fn transcode_video(
 
             to_yuv_scaler.run(&out_rgba_frame, &mut yuv_frame)?;
 
-            let mut pts = decoded
-                .timestamp()
-                .map(|ts| ts.rescale(in_video_tb, enc_time_base))
-                .unwrap_or(frames_processed as i64);
+            let mut pts = src_ts.rescale(in_video_tb, enc_time_base);
             if let Some(prev) = last_pts {
                 if pts <= prev {
                     pts = prev + 1;
@@ -536,6 +616,13 @@ pub fn transcode_video(
     drain_encoded(&mut encoder, &mut octx)?;
 
     octx.write_trailer()?;
+
+    if frames_processed == 0 {
+        return Err(ReefShaderError::Message(format!(
+            "No video frames decoded from {}",
+            input.display()
+        )));
+    }
 
     Ok(ProcessSummary {
         frames_processed,
@@ -647,5 +734,24 @@ mod tests {
 
         let _ = std::fs::remove_file(&no_imu);
         let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn compute_output_dimensions_fails_on_invalid_inputs() {
+        use crate::video::compute_output_dimensions;
+
+        let default_cfg = ProcessingConfig::default();
+        assert!(compute_output_dimensions(0, 480, &default_cfg).is_err());
+        assert!(compute_output_dimensions(640, 0, &default_cfg).is_err());
+
+        let mut missing_width = ProcessingConfig::default();
+        missing_width.scaling.enabled = true;
+        missing_width.scaling.width = None;
+        assert!(compute_output_dimensions(640, 480, &missing_width).is_err());
+
+        let mut zero_width = ProcessingConfig::default();
+        zero_width.scaling.enabled = true;
+        zero_width.scaling.width = Some(0);
+        assert!(compute_output_dimensions(640, 480, &zero_width).is_err());
     }
 }

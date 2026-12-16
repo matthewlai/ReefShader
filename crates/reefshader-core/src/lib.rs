@@ -34,10 +34,10 @@ pub fn process_video(
         meta.frame_count
     );
 
-    let (out_w, out_h) = video::compute_output_dimensions(meta.width, meta.height, config);
+    let (out_w, out_h) = video::compute_output_dimensions(meta.width, meta.height, config)?;
 
     let stabilizer = if config.gyroflow.enabled {
-        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu);
+        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
         stab.prepare(
             input,
             meta.duration_ms,
@@ -65,7 +65,7 @@ pub fn process_video(
         None
     };
 
-    let mut pipeline = ColourPipeline::new(config.force_cpu);
+    let mut pipeline = ColourPipeline::new(config.force_cpu)?;
     let summary =
         video::transcode_video(input, output, config, &mut pipeline, stabilizer.as_ref())?;
 

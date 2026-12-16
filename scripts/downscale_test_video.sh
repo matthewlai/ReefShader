@@ -97,10 +97,11 @@ done < <(
 #    replacing only the video track (and dropping DJI debug track dbgi).
 #    Preserve original tkhd layout dimensions so DJI djmd focal_length (stored in original sensor
 #    pixels) matches calib_dimension when parsed by Gyroflow / telemetry-parser.
-ADD_SPEC="${TMP_VIDEO}#video"
-if [[ -n "$ORIG_DIMS" ]]; then
-  ADD_SPEC="${ADD_SPEC}:layout=${ORIG_DIMS}"
+if [[ -z "$ORIG_DIMS" ]]; then
+  echo "Error: could not determine original video dimensions for $INPUT" >&2
+  exit 1
 fi
+ADD_SPEC="${TMP_VIDEO}#video:layout=${ORIG_DIMS}"
 
 MP4Box \
   "${REM_ARGS[@]}" \
