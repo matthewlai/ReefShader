@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessingConfig {
     pub scaling: ScalingConfig,
     pub gamma: GammaConfig,
@@ -27,7 +27,7 @@ impl Default for ProcessingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScalingConfig {
     pub enabled: bool,
     /// Target output width in pixels (`None` preserves source resolution).
@@ -43,7 +43,7 @@ impl Default for ScalingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GammaConfig {
     pub enabled: bool,
     pub gamma: f32,
@@ -58,7 +58,7 @@ impl Default for GammaConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColourNormConfig {
     pub enabled: bool,
     pub max_gain: f32,
@@ -86,7 +86,7 @@ impl Default for ColourNormConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GyroflowConfig {
     pub enabled: bool,
     pub underwater: bool,
@@ -116,12 +116,12 @@ impl Default for GyroflowConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputConfig {
     pub side_by_side: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeConfig {
     /// Optional explicit FFmpeg encoder name (e.g. `hevc_videotoolbox`, `libx265`, `libx264`).
     /// When `None`, ReefShader picks the best available encoder for the platform.

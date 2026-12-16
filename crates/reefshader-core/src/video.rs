@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::colour::{ColourBackend, ColourPipeline};
 use crate::config::ProcessingConfig;
@@ -13,6 +14,30 @@ pub struct VideoMetadata {
     pub fps: f64,
     pub duration_ms: f64,
     pub frame_count: usize,
+    pub decoder_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderInfo {
+    pub name: String,
+    pub display_name: String,
+    pub hardware: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscodeProgress {
+    pub frames_processed: usize,
+    pub total_frames: usize,
+    pub frame_time_secs: f64,
+    pub fps: f64,
+    pub preview: Option<ProgressFrame>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,12 +122,18 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         estimated
     };
 
+    let decoder_name = video
+        .codec()
+        .map(|c| c.name().to_string())
+        .unwrap_or_else(|| video.id().name().to_string());
+
     Ok(VideoMetadata {
         width: video.width(),
         height: video.height(),
         fps,
         duration_ms: duration_secs * 1000.0,
         frame_count,
+        decoder_name,
     })
 }
 
@@ -227,7 +258,44 @@ fn open_video_encoder(
 }
 
 #[cfg(feature = "ffmpeg")]
-fn copy_frame_to_rgba16_buf(
+pub fn available_encoders() -> Vec<EncoderInfo> {
+    let candidates: &[(&str, &str, bool)] = if cfg!(target_os = "macos") {
+        &[
+            ("hevc_videotoolbox", "HEVC (Apple VideoToolbox)", true),
+            ("h264_videotoolbox", "H.264 (Apple VideoToolbox)", true),
+            ("libx265", "HEVC (libx265 Software)", false),
+            ("libx264", "H.264 (libx264 Software)", false),
+        ]
+    } else {
+        &[
+            ("hevc_nvenc", "HEVC (NVIDIA NVENC)", true),
+            ("h264_nvenc", "H.264 (NVIDIA NVENC)", true),
+            ("hevc_vaapi", "HEVC (VA-API)", true),
+            ("h264_vaapi", "H.264 (VA-API)", true),
+            ("hevc_qsv", "HEVC (Intel QuickSync)", true),
+            ("h264_qsv", "H.264 (Intel QuickSync)", true),
+            ("libx265", "HEVC (libx265 Software)", false),
+            ("libx264", "H.264 (libx264 Software)", false),
+        ]
+    };
+
+    let fps = ffmpeg_next::Rational(30, 1);
+    let tb = ffmpeg_next::Rational(1, 30);
+    let mut result = Vec::new();
+    for &(name, display_name, hardware) in candidates {
+        if open_video_encoder(Some(name), 320, 240, fps, tb, 5, false).is_ok() {
+            result.push(EncoderInfo {
+                name: name.to_string(),
+                display_name: display_name.to_string(),
+                hardware,
+            });
+        }
+    }
+    result
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn copy_frame_to_rgba16_buf(
     frame: &ffmpeg_next::frame::Video,
     width: u32,
     height: u32,
@@ -279,12 +347,71 @@ fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height
 }
 
 #[cfg(feature = "ffmpeg")]
+pub(crate) fn rgba16_to_rgba8_downsampled(
+    src: &[u16],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> ProgressFrame {
+    let scale = (f64::from(max_w) / f64::from(src_w))
+        .min(f64::from(max_h) / f64::from(src_h))
+        .min(1.0);
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+    let mut rgba8 = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+
+    if dst_w == src_w && dst_h == src_h {
+        for (dst, &s) in rgba8.iter_mut().zip(src.iter()) {
+            *dst = (s >> 8) as u8;
+        }
+    } else {
+        let sw = src_w as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        for y in 0..dh {
+            let sy = ((y as u64) * (src_h as u64) / (dst_h as u64)) as usize;
+            let src_row = sy * sw * 4;
+            let dst_row = y * dw * 4;
+            for x in 0..dw {
+                let sx = ((x as u64) * (src_w as u64) / (dst_w as u64)) as usize;
+                let s_off = src_row + sx * 4;
+                let d_off = dst_row + x * 4;
+                rgba8[d_off] = (src[s_off] >> 8) as u8;
+                rgba8[d_off + 1] = (src[s_off + 1] >> 8) as u8;
+                rgba8[d_off + 2] = (src[s_off + 2] >> 8) as u8;
+                rgba8[d_off + 3] = 255;
+            }
+        }
+    }
+
+    ProgressFrame {
+        width: dst_w,
+        height: dst_h,
+        rgba8,
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 pub fn transcode_video(
     input: &Path,
     output: &Path,
     config: &ProcessingConfig,
     pipeline: &mut ColourPipeline,
     stabilizer: Option<&Stabilizer>,
+) -> Result<ProcessSummary> {
+    transcode_video_with_progress(input, output, config, pipeline, stabilizer, None, None)
+}
+
+#[cfg(feature = "ffmpeg")]
+pub fn transcode_video_with_progress(
+    input: &Path,
+    output: &Path,
+    config: &ProcessingConfig,
+    pipeline: &mut ColourPipeline,
+    stabilizer: Option<&Stabilizer>,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {
     use ffmpeg_next::{Packet, Rational, Rescale, codec, encoder, format, frame, media, picture, software::scaling};
 
@@ -443,9 +570,24 @@ pub fn transcode_video(
         colour_config.output.side_by_side = false;
     }
 
+    let meta_total_frames = {
+        let stream = ictx.stream(best_video_idx).ok_or_else(|| {
+            ReefShaderError::Message(format!("No video stream found in {}", input.display()))
+        })?;
+        if stream.frames() > 0 {
+            stream.frames() as usize
+        } else {
+            let rate = stream_frame_rate(&stream, input)?;
+            let fps = f64::from(rate.numerator()) / f64::from(rate.denominator());
+            let duration_secs = ictx.duration() as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE);
+            ((duration_secs * fps).round() as usize).max(1)
+        }
+    };
+
     let mut frames_processed = 0usize;
     let mut last_pts: Option<i64> = None;
     let mut first_pts_us: Option<i64> = None;
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
 
     let drain_encoded = |enc: &mut ffmpeg_next::encoder::Video,
                          octx: &mut format::context::Output|
@@ -464,6 +606,9 @@ pub fn transcode_video(
                                octx: &mut format::context::Output|
      -> Result<()> {
         while dec.receive_frame(&mut decoded).is_ok() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(ReefShaderError::Cancelled);
+            }
             let src_fmt = decoded.format();
             let src_w = decoded.width();
             let src_h = decoded.height();
@@ -587,35 +732,88 @@ pub fn transcode_video(
             if frames_processed % 100 == 0 {
                 log::info!("Processed {} frames...", frames_processed);
             }
+
+            if let Some(cb) = on_progress.as_deref_mut() {
+                let now = Instant::now();
+                if now.duration_since(last_progress_emit) >= Duration::from_millis(100)
+                    || frames_processed == 1
+                {
+                    last_progress_emit = now;
+                    let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+                    let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                    let base = *first_pts_us.get_or_insert(us);
+                    let frame_time_secs = ((us - base).max(0) as f64) / 1_000_000.0;
+                    let preview = Some(rgba16_to_rgba8_downsampled(
+                        &out_rgba_buf,
+                        out_w,
+                        out_h,
+                        960,
+                        540,
+                    ));
+                    cb(TranscodeProgress {
+                        frames_processed,
+                        total_frames: meta_total_frames,
+                        frame_time_secs,
+                        fps: frames_processed as f64 / elapsed,
+                        preview,
+                    });
+                }
+            }
         }
         Ok(())
     };
 
-    for (stream, mut packet) in ictx.packets() {
-        let ist_idx = stream.index();
-        let ost_idx = stream_mapping[ist_idx];
-        if ost_idx < 0 {
-            continue;
+    let run_result: Result<()> = (|| {
+        for (stream, mut packet) in ictx.packets() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(ReefShaderError::Cancelled);
+            }
+            let ist_idx = stream.index();
+            let ost_idx = stream_mapping[ist_idx];
+            if ost_idx < 0 {
+                continue;
+            }
+            if ist_idx == best_video_idx {
+                decoder.send_packet(&packet)?;
+                process_decoded(&mut decoder, &mut encoder, &mut octx)?;
+            } else {
+                let ost_tb = ost_time_bases[ost_idx as usize];
+                packet.rescale_ts(ist_time_bases[ist_idx], ost_tb);
+                packet.set_position(-1);
+                packet.set_stream(ost_idx as usize);
+                packet.write_interleaved(&mut octx)?;
+            }
         }
-        if ist_idx == best_video_idx {
-            decoder.send_packet(&packet)?;
-            process_decoded(&mut decoder, &mut encoder, &mut octx)?;
-        } else {
-            let ost_tb = ost_time_bases[ost_idx as usize];
-            packet.rescale_ts(ist_time_bases[ist_idx], ost_tb);
-            packet.set_position(-1);
-            packet.set_stream(ost_idx as usize);
-            packet.write_interleaved(&mut octx)?;
+
+        decoder.send_eof()?;
+        process_decoded(&mut decoder, &mut encoder, &mut octx)?;
+
+        encoder.send_eof()?;
+        drain_encoded(&mut encoder, &mut octx)?;
+
+        octx.write_trailer()?;
+        Ok(())
+    })();
+
+    drop(octx);
+
+    if let Err(err) = run_result {
+        if matches!(err, ReefShaderError::Cancelled) {
+            let _ = std::fs::remove_file(output);
         }
+        return Err(err);
     }
 
-    decoder.send_eof()?;
-    process_decoded(&mut decoder, &mut encoder, &mut octx)?;
-
-    encoder.send_eof()?;
-    drain_encoded(&mut encoder, &mut octx)?;
-
-    octx.write_trailer()?;
+    if let Some(cb) = on_progress.as_deref_mut() {
+        let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+        cb(TranscodeProgress {
+            frames_processed,
+            total_frames: frames_processed.max(meta_total_frames),
+            frame_time_secs: 0.0,
+            fps: frames_processed as f64 / elapsed,
+            preview: None,
+        });
+    }
 
     if frames_processed == 0 {
         return Err(ReefShaderError::Message(format!(
@@ -648,12 +846,32 @@ pub fn probe_video(_path: &Path) -> Result<VideoMetadata> {
 }
 
 #[cfg(not(feature = "ffmpeg"))]
+pub fn available_encoders() -> Vec<EncoderInfo> {
+    Vec::new()
+}
+
+#[cfg(not(feature = "ffmpeg"))]
 pub fn transcode_video(
     _input: &Path,
     _output: &Path,
     _config: &ProcessingConfig,
     _pipeline: &mut ColourPipeline,
     _stabilizer: Option<&Stabilizer>,
+) -> Result<ProcessSummary> {
+    Err(ReefShaderError::Message(
+        "Built without ffmpeg feature".to_string(),
+    ))
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+pub fn transcode_video_with_progress(
+    _input: &Path,
+    _output: &Path,
+    _config: &ProcessingConfig,
+    _pipeline: &mut ColourPipeline,
+    _stabilizer: Option<&Stabilizer>,
+    _cancel: Option<&AtomicBool>,
+    _on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {
     Err(ReefShaderError::Message(
         "Built without ffmpeg feature".to_string(),
@@ -753,5 +971,50 @@ mod tests {
         zero_width.scaling.enabled = true;
         zero_width.scaling.width = Some(0);
         assert!(compute_output_dimensions(640, 480, &zero_width).is_err());
+    }
+
+    #[test]
+    fn available_encoders_returns_at_least_one() {
+        init_ffmpeg().unwrap();
+        let encoders = crate::video::available_encoders();
+        assert!(!encoders.is_empty(), "expected at least one usable encoder");
+    }
+
+    #[test]
+    fn process_video_with_progress_supports_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        init_ffmpeg().unwrap();
+        let input = test_file("wobbegong.mp4");
+        let output = std::env::temp_dir().join("reefshader_test_cancel.mp4");
+        let _ = std::fs::remove_file(&output);
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gyroflow.enabled = false;
+        cfg.encode.codec = Some("libx264".to_string());
+
+        let cancel = AtomicBool::new(false);
+        let mut seen_progress = 0usize;
+        let mut on_progress = |_p: crate::video::TranscodeProgress| {
+            seen_progress += 1;
+            cancel.store(true, Ordering::Relaxed);
+        };
+
+        let err = crate::process_video_with_progress(
+            &input,
+            &output,
+            &cfg,
+            Some(&cancel),
+            Some(&mut on_progress),
+        )
+        .expect_err("cancelled export must return Cancelled");
+
+        assert!(
+            matches!(err, crate::error::ReefShaderError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(seen_progress >= 1);
+        assert!(!output.exists(), "partial output file should be cleaned up");
     }
 }

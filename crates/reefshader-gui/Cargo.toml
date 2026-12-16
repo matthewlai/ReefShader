@@ -1,0 +1,21 @@
+[package]
+name = "reefshader-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "reefshader-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+log.workspace = true
+reefshader-core = { path = "../reefshader-core" }
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

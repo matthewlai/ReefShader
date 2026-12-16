@@ -2,16 +2,18 @@ pub mod colour;
 pub mod config;
 pub mod error;
 pub mod gpu;
+pub mod preview;
 pub mod stabilize;
 pub mod video;
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use colour::ColourPipeline;
 use config::ProcessingConfig;
 use error::Result;
 use stabilize::Stabilizer;
-use video::ProcessSummary;
+use video::{ProcessSummary, TranscodeProgress};
 
 pub fn init() -> Result<()> {
     video::init_ffmpeg()?;
@@ -22,6 +24,16 @@ pub fn process_video(
     input: &Path,
     output: &Path,
     config: &ProcessingConfig,
+) -> Result<ProcessSummary> {
+    process_video_with_progress(input, output, config, None, None)
+}
+
+pub fn process_video_with_progress(
+    input: &Path,
+    output: &Path,
+    config: &ProcessingConfig,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {
     let meta = video::probe_video(input)?;
     log::info!(
@@ -66,8 +78,15 @@ pub fn process_video(
     };
 
     let mut pipeline = ColourPipeline::new(config.force_cpu)?;
-    let summary =
-        video::transcode_video(input, output, config, &mut pipeline, stabilizer.as_ref())?;
+    let summary = video::transcode_video_with_progress(
+        input,
+        output,
+        config,
+        &mut pipeline,
+        stabilizer.as_ref(),
+        cancel,
+        on_progress,
+    )?;
 
     log::info!(
         "Finished {} -> {} ({} frames, {}x{}, backend={}, stabilized={}, encoder={}, {:.2}s)",

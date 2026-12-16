@@ -18,6 +18,9 @@ pub enum ReefShaderError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Processing cancelled")]
+    Cancelled,
+
     #[error("{0}")]
     Message(String),
 }

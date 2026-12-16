@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
@@ -19,6 +19,7 @@ static GYROFLOW_GPU_AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// and full 16-bit (`RGBA16`) per-frame stabilization.
 pub struct Stabilizer {
     manager: StabilizationManager,
+    loaded_lens_profile: Option<PathBuf>,
 }
 
 impl Stabilizer {
@@ -44,7 +45,10 @@ impl Stabilizer {
         }
 
         Self::apply_config(&manager, config)?;
-        Ok(Self { manager })
+        Ok(Self {
+            manager,
+            loaded_lens_profile: config.lens_profile.clone(),
+        })
     }
 
     fn apply_config(manager: &StabilizationManager, config: &GyroflowConfig) -> Result<()> {
@@ -97,6 +101,9 @@ impl Stabilizer {
         if let Some(lock_percent) = config.horizon_lock {
             manager.set_horizon_lock(lock_percent, 0.0, false, 0.0, false, 0.0, 500.0, 1.0, 0.0);
             manager.set_use_gravity_vectors(true);
+        } else {
+            manager.set_horizon_lock(0.0, 0.0, false, 0.0, false, 0.0, 500.0, 1.0, 0.0);
+            manager.set_use_gravity_vectors(false);
         }
 
         Ok(())
@@ -226,6 +233,38 @@ impl Stabilizer {
                 ReadoutDirection::TopToBottom
             });
         }
+    }
+
+    /// Updates stabilization parameters and output dimensions on an already-prepared
+    /// `Stabilizer` without reloading IMU telemetry from disk.
+    pub fn update_config(
+        &mut self,
+        config: &GyroflowConfig,
+        out_size: (usize, usize),
+    ) -> Result<()> {
+        if out_size.0 == 0 || out_size.1 == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid output dimensions for stabilization: {}x{}",
+                out_size.0, out_size.1
+            )));
+        }
+
+        self.manager.set_output_size(out_size.0, out_size.1);
+
+        if self.loaded_lens_profile != config.lens_profile {
+            if let Some(ref profile_path) = config.lens_profile {
+                let profile_str = profile_path.to_string_lossy();
+                self.manager.load_lens_profile(&profile_str)?;
+                self.apply_lens_readout_time();
+            } else {
+                self.autoload_lens_profile()?;
+            }
+            self.loaded_lens_profile = config.lens_profile.clone();
+        }
+
+        Self::apply_config(&self.manager, config)?;
+        self.manager.recompute_blocking();
+        Ok(())
     }
 
     /// Stabilizes a single tightly-packed `RGBA64LE` (`RGBA16`) frame from `src` into `dst`,
