@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["ffmpeg"]
+default = ["ffmpeg", "bundle-lens-profiles"]
 ffmpeg = ["dep:ffmpeg-next"]
 bundle-lens-profiles = ["gyroflow-core/bundle-lens-profiles"]
 

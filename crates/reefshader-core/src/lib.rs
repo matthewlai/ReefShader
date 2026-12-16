@@ -34,42 +34,50 @@ pub fn process_video(
         meta.frame_count
     );
 
-    if config.gyroflow.enabled {
-        let stabilizer = Stabilizer::new(&config.gyroflow);
-        match stabilizer.load_video_metadata(
+    let (out_w, out_h) = video::compute_output_dimensions(meta.width, meta.height, config);
+
+    let stabilizer = if config.gyroflow.enabled {
+        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu);
+        stab.prepare(
             input,
             meta.duration_ms,
             meta.fps,
             meta.frame_count,
             (meta.width as usize, meta.height as usize),
-        ) {
-            Ok(()) => {
-                log::info!(
-                    "Gyroflow metadata loaded (refraction={:.2}); per-frame stabilization pass not wired yet",
-                    if config.gyroflow.underwater {
-                        config.gyroflow.light_refraction_coefficient
-                    } else {
-                        1.0
-                    }
-                );
-            }
-            Err(err) => {
-                log::warn!("Skipping Gyroflow metadata ({err})");
-            }
-        }
-    }
+            (out_w as usize, out_h as usize),
+            &config.gyroflow,
+        )?;
+        let profile = stab
+            .lens_profile_name()
+            .unwrap_or_else(|| "none (gyro only)".to_string());
+        log::info!(
+            "Gyroflow stabilization ready (refraction={:.2}, smoothness={:.2}, lens_profile={})",
+            if config.gyroflow.underwater {
+                config.gyroflow.light_refraction_coefficient
+            } else {
+                1.0
+            },
+            config.gyroflow.smoothness,
+            profile
+        );
+        Some(stab)
+    } else {
+        None
+    };
 
     let mut pipeline = ColourPipeline::new(config.force_cpu);
-    let summary = video::transcode_video(input, output, config, &mut pipeline)?;
+    let summary =
+        video::transcode_video(input, output, config, &mut pipeline, stabilizer.as_ref())?;
 
     log::info!(
-        "Finished {} -> {} ({} frames, {}x{}, backend={}, encoder={}, {:.2}s)",
+        "Finished {} -> {} ({} frames, {}x{}, backend={}, stabilized={}, encoder={}, {:.2}s)",
         input.display(),
         output.display(),
         summary.frames_processed,
         summary.width,
         summary.height,
         summary.colour_backend.name(),
+        summary.stabilized,
         summary.encoder_name,
         summary.elapsed_secs
     );

@@ -1,41 +1,97 @@
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 
 use gyroflow_core::StabilizationManager;
+use gyroflow_core::gpu::{BufferDescription, BufferSource, Buffers};
 use gyroflow_core::gyro_source::FileLoadOptions;
+use gyroflow_core::stabilization::RGBA16;
+use gyroflow_core::stabilization_params::ReadoutDirection;
 
 use crate::config::GyroflowConfig;
-use crate::error::Result;
+use crate::error::{ReefShaderError, Result};
 
-/// Wrapper around `gyroflow_core::StabilizationManager` configured for underwater refraction.
+static GYROFLOW_GPU_INIT: Once = Once::new();
+static GYROFLOW_GPU_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Wrapper around `gyroflow_core::StabilizationManager` configured for underwater refraction
+/// and full 16-bit (`RGBA16`) per-frame stabilization.
 pub struct Stabilizer {
     manager: StabilizationManager,
 }
 
 impl Stabilizer {
-    pub fn new(config: &GyroflowConfig) -> Self {
+    pub fn new(config: &GyroflowConfig, force_cpu: bool) -> Self {
+        if !force_cpu {
+            GYROFLOW_GPU_INIT.call_once(|| {
+                if let Some((api, device)) = gyroflow_core::gpu::initialize_contexts() {
+                    log::info!("Initialized Gyroflow GPU backend: {api} ({device})");
+                    GYROFLOW_GPU_AVAILABLE.store(true, Ordering::SeqCst);
+                } else {
+                    log::warn!("Gyroflow GPU initialization unavailable; falling back to CPU");
+                }
+            });
+        }
+
         let manager = StabilizationManager::default();
+        if force_cpu || !GYROFLOW_GPU_AVAILABLE.load(Ordering::SeqCst) {
+            manager.set_device(-1);
+        }
+
+        Self::apply_config(&manager, config);
+        Self { manager }
+    }
+
+    fn apply_config(manager: &StabilizationManager, config: &GyroflowConfig) {
         let refraction = if config.underwater {
             config.light_refraction_coefficient
         } else {
             1.0
         };
-        manager.params.write().light_refraction_coefficient = refraction;
-        Self { manager }
+
+        {
+            let mut params = manager.params.write();
+            params.light_refraction_coefficient = refraction;
+            if config.adaptive_zoom < 0.0 {
+                params.adaptive_zoom_method = 0;
+                params.adaptive_zoom_window = 0.0;
+            } else if config.adaptive_zoom == 0.0 {
+                params.adaptive_zoom_method = 2; // Static zoom
+                params.adaptive_zoom_window = 0.0;
+            } else {
+                params.adaptive_zoom_method = 1; // Dynamic zoom
+                params.adaptive_zoom_window = config.adaptive_zoom;
+            }
+        }
+
+        manager.set_smoothing_param("smoothness", config.smoothness);
+
+        if let Some(lock_percent) = config.horizon_lock {
+            let clamped = lock_percent.clamp(0.0, 100.0);
+            manager.set_horizon_lock(clamped, 0.0, false, 0.0, false, 0.0, 500.0, 1.0, 0.0);
+            manager.set_use_gravity_vectors(true);
+        }
     }
 
-    pub fn load_video_metadata(
+    /// Loads IMU telemetry and lens profile for `video_path`, configures input/output sizes,
+    /// and precomputes smoothing and adaptive zoom curves.
+    ///
+    /// Returns an error if the video does not contain usable IMU/gyro telemetry.
+    pub fn prepare(
         &self,
         video_path: &Path,
         duration_ms: f64,
         fps: f64,
         frame_count: usize,
-        size: (usize, usize),
+        src_size: (usize, usize),
+        out_size: (usize, usize),
+        config: &GyroflowConfig,
     ) -> Result<()> {
         self.manager
-            .init_from_video_data(duration_ms, fps, frame_count, size);
+            .init_from_video_data(duration_ms, fps, frame_count, src_size);
+        self.manager.set_output_size(out_size.0, out_size.1);
+        *self.manager.camera_id.write() = None;
 
         let mut file = File::open(video_path)?;
         let filesize = file.metadata()?.len();
@@ -45,12 +101,281 @@ impl Stabilizer {
 
         self.manager
             .load_gyro_data(&mut file, filesize, &url, true, &options, |_| {}, cancel)?;
+
+        if !self.has_gyro_data() {
+            return Err(ReefShaderError::Message(format!(
+                "No IMU/gyro telemetry found in {}",
+                video_path.display()
+            )));
+        }
+
+        if let Some(ref profile_path) = config.lens_profile {
+            let profile_str = profile_path.to_string_lossy();
+            self.manager.load_lens_profile(&profile_str)?;
+            self.apply_lens_readout_time();
+        } else {
+            self.autoload_lens_profile()?;
+        }
+
+        // Re-apply user config after init_from_video_data / lens loading so nothing is overwritten.
+        Self::apply_config(&self.manager, config);
         self.manager.recompute_blocking();
 
         Ok(())
     }
 
+    fn autoload_lens_profile(&self) -> Result<()> {
+        let has_builtin_profile = {
+            let gyro = self.manager.gyro.read();
+            let file_metadata = gyro.file_metadata.read();
+            file_metadata
+                .lens_profile
+                .as_ref()
+                .map(|v| v.is_object())
+                .unwrap_or(false)
+        };
+
+        let id_str = self
+            .manager
+            .camera_id
+            .read()
+            .as_ref()
+            .map(|id| id.get_identifier_for_autoload())
+            .unwrap_or_default();
+
+        if !id_str.is_empty() && !has_builtin_profile {
+            if !self.manager.lens_profile_db.read().loaded {
+                let mut db = self.manager.lens_profile_db.write();
+                db.load_all();
+            }
+            let in_db = self.manager.lens_profile_db.read().contains_id(&id_str);
+            if in_db {
+                self.manager.load_lens_profile(&id_str)?;
+                self.apply_lens_readout_time();
+            } else {
+                log::info!(
+                    "No bundled lens profile matched camera id '{id_str}'; stabilizing with gyro only"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_lens_readout_time(&self) {
+        let (fr, frd) = {
+            let lens = self.manager.lens.read();
+            (lens.frame_readout_time, lens.frame_readout_direction)
+        };
+        if let Some(fr) = fr {
+            let mut params = self.manager.params.write();
+            params.frame_readout_time = fr.abs();
+            params.frame_readout_direction = frd.unwrap_or(if fr < 0.0 {
+                ReadoutDirection::BottomToTop
+            } else {
+                ReadoutDirection::TopToBottom
+            });
+        }
+    }
+
+    /// Stabilizes a single tightly-packed `RGBA64LE` (`RGBA16`) frame from `src` into `dst`,
+    /// preserving full 16-bit per-channel precision.
+    pub fn stabilize_rgba16(
+        &self,
+        timestamp_us: i64,
+        frame_idx: usize,
+        src: &mut [u16],
+        src_size: (u32, u32),
+        dst: &mut [u16],
+        dst_size: (u32, u32),
+    ) -> Result<()> {
+        let (src_w, src_h) = (src_size.0 as usize, src_size.1 as usize);
+        let (dst_w, dst_h) = (dst_size.0 as usize, dst_size.1 as usize);
+
+        let expected_src = src_w * src_h * 4;
+        if src.len() != expected_src {
+            return Err(ReefShaderError::Message(format!(
+                "Stabilizer input buffer mismatch: got {}, expected {} ({}x{} RGBA16)",
+                src.len(),
+                expected_src,
+                src_w,
+                src_h
+            )));
+        }
+
+        let expected_dst = dst_w * dst_h * 4;
+        if dst.len() != expected_dst {
+            return Err(ReefShaderError::Message(format!(
+                "Stabilizer output buffer mismatch: got {}, expected {} ({}x{} RGBA16)",
+                dst.len(),
+                expected_dst,
+                dst_w,
+                dst_h
+            )));
+        }
+
+        let mut buffers = Buffers {
+            input: BufferDescription {
+                size: (src_w, src_h, src_w * 8),
+                data: BufferSource::Cpu {
+                    buffer: bytemuck::cast_slice_mut(src),
+                },
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (dst_w, dst_h, dst_w * 8),
+                data: BufferSource::Cpu {
+                    buffer: bytemuck::cast_slice_mut(dst),
+                },
+                ..Default::default()
+            },
+        };
+
+        self.manager
+            .process_pixels::<RGBA16>(timestamp_us, Some(frame_idx), &mut buffers)?;
+
+        Ok(())
+    }
+
+    pub fn has_gyro_data(&self) -> bool {
+        !self.manager.gyro.read().quaternions.is_empty()
+    }
+
+    pub fn lens_profile_name(&self) -> Option<String> {
+        let lens = self.manager.lens.read();
+        let name = lens.get_display_name();
+        if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
     pub fn inner(&self) -> &StabilizationManager {
         &self.manager
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::video::{init_ffmpeg, probe_video};
+
+    fn test_file(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_files")
+            .join(name)
+    }
+
+    #[test]
+    fn loads_dji_imu_from_wobbegong() {
+        init_ffmpeg().unwrap();
+        let path = test_file("wobbegong.mp4");
+        let meta = probe_video(&path).unwrap();
+        let cfg = GyroflowConfig::default();
+
+        let stab = Stabilizer::new(&cfg, true);
+        stab.prepare(
+            &path,
+            meta.duration_ms,
+            meta.fps,
+            meta.frame_count,
+            (meta.width as usize, meta.height as usize),
+            (meta.width as usize, meta.height as usize),
+            &cfg,
+        )
+        .expect("wobbegong.mp4 should contain valid DJI IMU data");
+
+        assert!(stab.has_gyro_data());
+        assert!((stab.inner().params.read().light_refraction_coefficient - 1.33).abs() < 1e-6);
+        let lens = stab.inner().lens.read();
+        assert_eq!(lens.calib_dimension.w, 3840);
+        assert_eq!(lens.calib_dimension.h, 2880);
+    }
+
+    #[test]
+    fn stabilizes_rgba16_frame_preserving_16bit_precision() {
+        init_ffmpeg().unwrap();
+        let path = test_file("wobbegong.mp4");
+        let meta = probe_video(&path).unwrap();
+        let cfg = GyroflowConfig::default();
+
+        let stab = Stabilizer::new(&cfg, true);
+        stab.prepare(
+            &path,
+            meta.duration_ms,
+            meta.fps,
+            meta.frame_count,
+            (meta.width as usize, meta.height as usize),
+            (meta.width as usize, meta.height as usize),
+            &cfg,
+        )
+        .unwrap();
+
+        let (w, h) = (meta.width, meta.height);
+        let mut src = vec![0u16; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                // Smooth 16-bit ramp with non-8-bit-quantized low bits + spatial pattern.
+                src[idx] = ((x * 97 + y * 13) % 65535) as u16;
+                src[idx + 1] = ((y * 131 + x * 7) % 65535) as u16;
+                src[idx + 2] = (((x ^ y) * 53) % 65535) as u16;
+                src[idx + 3] = 65535;
+            }
+        }
+        let original = src.clone();
+        let mut dst = vec![0u16; src.len()];
+
+        stab.stabilize_rgba16(3_000_000, 150, &mut src, (w, h), &mut dst, (w, h))
+            .unwrap();
+
+        assert_ne!(dst, original, "stabilization should transform the frame");
+        assert!(
+            dst.iter().any(|&v| v > 0 && v < 65535 && v % 257 != 0),
+            "output should retain full 16-bit precision without 8-bit quantization"
+        );
+    }
+
+    #[test]
+    fn errors_when_imu_missing() {
+        init_ffmpeg().unwrap();
+        let src = test_file("wobbegong.mp4");
+        let no_imu = std::env::temp_dir().join("reefshader_test_stabilize_no_imu.mp4");
+        let _ = std::fs::remove_file(&no_imu);
+
+        // Produce a valid MP4 without IMU/data tracks.
+        let mut strip_cfg = crate::config::ProcessingConfig::default();
+        strip_cfg.force_cpu = true;
+        strip_cfg.gyroflow.enabled = false;
+        strip_cfg.scaling.enabled = true;
+        strip_cfg.scaling.width = Some(160);
+        strip_cfg.encode.codec = Some("libx264".to_string());
+        crate::process_video(&src, &no_imu, &strip_cfg).unwrap();
+
+        let meta = probe_video(&no_imu).unwrap();
+        let cfg = GyroflowConfig::default();
+
+        let stab = Stabilizer::new(&cfg, true);
+        let err = stab
+            .prepare(
+                &no_imu,
+                meta.duration_ms,
+                meta.fps,
+                meta.frame_count,
+                (meta.width as usize, meta.height as usize),
+                (meta.width as usize, meta.height as usize),
+                &cfg,
+            )
+            .expect_err("prepare must fail when video has no IMU data");
+
+        assert!(
+            matches!(err, ReefShaderError::Gyroflow(_) | ReefShaderError::Message(_)),
+            "expected Gyroflow/missing-IMU error, got: {err:?}"
+        );
+
+        let _ = std::fs::remove_file(&no_imu);
     }
 }

@@ -55,6 +55,22 @@ struct Cli {
     #[arg(long, default_value_t = 1.33)]
     refraction: f64,
 
+    /// Gyroflow smoothing strength (0.0 = minimal, 1.0 = maximum)
+    #[arg(long, default_value_t = 0.5)]
+    smoothness: f64,
+
+    /// Dynamic zoom window in seconds (0.0 = static zoom, < 0.0 = disabled)
+    #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+    adaptive_zoom: f64,
+
+    /// Optional horizon lock percentage (0.0..=100.0; omitted = disabled)
+    #[arg(long)]
+    horizon_lock: Option<f64>,
+
+    /// Optional custom Gyroflow lens profile JSON (omitted = auto-detect from camera metadata)
+    #[arg(long)]
+    lens_profile: Option<PathBuf>,
+
     /// Render processed and original video side by side
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     side_by_side: bool,
@@ -91,6 +107,10 @@ fn main() -> Result<()> {
     config.gyroflow.enabled = cli.gyroflow;
     config.gyroflow.underwater = cli.underwater;
     config.gyroflow.light_refraction_coefficient = cli.refraction;
+    config.gyroflow.smoothness = cli.smoothness;
+    config.gyroflow.adaptive_zoom = cli.adaptive_zoom;
+    config.gyroflow.horizon_lock = cli.horizon_lock;
+    config.gyroflow.lens_profile = cli.lens_profile;
     config.output.side_by_side = cli.side_by_side;
     config.encode.codec = cli.codec;
     config.encode.bitrate_mbps = cli.bitrate;
@@ -98,12 +118,13 @@ fn main() -> Result<()> {
 
     let summary = reefshader_core::process_video(&cli.input, &cli.output, &config)?;
     println!(
-        "Done: {} frames ({}x{}) via {} [{}] -> {} ({:.2}s)",
+        "Done: {} frames ({}x{}) via {} [colour={}, gyroflow={}] -> {} ({:.2}s)",
         summary.frames_processed,
         summary.width,
         summary.height,
         summary.encoder_name,
         summary.colour_backend.name(),
+        if summary.stabilized { "on" } else { "off" },
         cli.output.display(),
         summary.elapsed_secs
     );
@@ -121,6 +142,10 @@ mod tests {
         assert!(cli.enable_gamma);
         assert!(cli.gyroflow);
         assert!(cli.underwater);
+        assert!((cli.smoothness - 0.5).abs() < 1e-6);
+        assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);
+        assert!(cli.horizon_lock.is_none());
+        assert!(cli.lens_profile.is_none());
         assert!(!cli.side_by_side);
         assert!(!cli.cpu);
     }

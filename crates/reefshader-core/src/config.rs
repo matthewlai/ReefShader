@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +92,14 @@ pub struct GyroflowConfig {
     pub underwater: bool,
     /// Index of refraction relative to air (1.33 for water, 1.0 for air).
     pub light_refraction_coefficient: f64,
+    /// Smoothing strength (0.0 = minimal, 1.0 = maximum; default 0.5).
+    pub smoothness: f64,
+    /// Dynamic zoom window in seconds (0.0 = static zoom, < 0.0 = disabled; default 4.0).
+    pub adaptive_zoom: f64,
+    /// Optional horizon lock amount in percent (0.0..=100.0; `None` = disabled).
+    pub horizon_lock: Option<f64>,
+    /// Optional path to a custom Gyroflow lens profile JSON (overrides auto-detection).
+    pub lens_profile: Option<PathBuf>,
 }
 
 impl Default for GyroflowConfig {
@@ -98,6 +108,10 @@ impl Default for GyroflowConfig {
             enabled: true,
             underwater: true,
             light_refraction_coefficient: 1.33,
+            smoothness: 0.5,
+            adaptive_zoom: 4.0,
+            horizon_lock: None,
+            lens_profile: None,
         }
     }
 }

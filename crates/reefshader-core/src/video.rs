@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::colour::{ColourBackend, ColourPipeline};
 use crate::config::ProcessingConfig;
 use crate::error::{ReefShaderError, Result};
+use crate::stabilize::Stabilizer;
 
 #[derive(Debug, Clone)]
 pub struct VideoMetadata {
@@ -21,6 +22,7 @@ pub struct ProcessSummary {
     pub height: u32,
     pub encoder_name: String,
     pub colour_backend: ColourBackend,
+    pub stabilized: bool,
     pub elapsed_secs: f64,
 }
 
@@ -71,8 +73,7 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     })
 }
 
-#[cfg(feature = "ffmpeg")]
-fn compute_output_dimensions(src_w: u32, src_h: u32, config: &ProcessingConfig) -> (u32, u32) {
+pub fn compute_output_dimensions(src_w: u32, src_h: u32, config: &ProcessingConfig) -> (u32, u32) {
     let (w, h) = if config.scaling.enabled {
         if let Some(target_w) = config.scaling.width.filter(|&w| w > 0) {
             let ratio = f64::from(target_w) / f64::from(src_w.max(1));
@@ -201,11 +202,25 @@ fn copy_rgba16_buf_to_frame(
 }
 
 #[cfg(feature = "ffmpeg")]
+fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
+    let w = width as usize;
+    let h = height as usize;
+    let half_u16s = (w / 2) * 4;
+    let row_u16s = w * 4;
+    for y in 0..h {
+        let row_start = y * row_u16s;
+        dst[row_start..row_start + half_u16s]
+            .copy_from_slice(&raw_src[row_start..row_start + half_u16s]);
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 pub fn transcode_video(
     input: &Path,
     output: &Path,
     config: &ProcessingConfig,
     pipeline: &mut ColourPipeline,
+    stabilizer: Option<&Stabilizer>,
 ) -> Result<ProcessSummary> {
     use ffmpeg_next::{Packet, Rational, Rescale, codec, encoder, format, frame, media, picture, software::scaling};
 
@@ -236,6 +251,7 @@ pub fn transcode_video(
     let mut out_video_idx: usize = 0;
     let mut in_video_tb = Rational(1, 30);
     let mut enc_time_base = Rational(1, 30);
+    let mut fps_f64 = 30.0f64;
     let mut out_w = 0u32;
     let mut out_h = 0u32;
 
@@ -259,6 +275,7 @@ pub fn transcode_video(
                 Rational(30, 1)
             };
             enc_time_base = fps_rational.invert();
+            fps_f64 = f64::from(fps_rational.numerator()) / f64::from(fps_rational.denominator());
             in_video_tb = ist.time_base();
 
             let (name, opened_enc) = open_video_encoder(
@@ -320,6 +337,8 @@ pub fn transcode_video(
 
     let mut to_rgba_scaler: Option<scaling::Context> = None;
     let mut to_rgba_src: Option<(ffmpeg_next::format::Pixel, u32, u32)> = None;
+    let mut raw_sbs_scaler: Option<scaling::Context> = None;
+    let mut raw_sbs_src: Option<(ffmpeg_next::format::Pixel, u32, u32)> = None;
     let mut to_yuv_scaler = scaling::Context::get(
         ffmpeg_next::format::Pixel::RGBA64LE,
         out_w,
@@ -331,12 +350,24 @@ pub fn transcode_video(
     )?;
 
     let mut decoded = frame::Video::empty();
-    let mut rgba_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
+    let mut src_rgba_frame: Option<frame::Video> = None;
+    let mut out_rgba_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
+    let mut raw_sbs_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
     let mut yuv_frame = frame::Video::new(ffmpeg_next::format::Pixel::YUV420P, out_w, out_h);
-    let mut rgba_buf: Vec<u16> = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    let mut src_rgba_buf: Vec<u16> = Vec::new();
+    let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
+    let mut raw_sbs_buf: Vec<u16> = Vec::new();
+
+    // When stabilizing with side-by-side enabled, run colour correction on the full stabilized
+    // frame and overlay the raw unstabilized left half afterwards.
+    let mut colour_config = config.clone();
+    if stabilizer.is_some() && config.output.side_by_side {
+        colour_config.output.side_by_side = false;
+    }
 
     let mut frames_processed = 0usize;
     let mut last_pts: Option<i64> = None;
+    let mut first_pts_us: Option<i64> = None;
 
     let drain_encoded = |enc: &mut ffmpeg_next::encoder::Video,
                          octx: &mut format::context::Output|
@@ -358,29 +389,102 @@ pub fn transcode_video(
             let src_fmt = decoded.format();
             let src_w = decoded.width();
             let src_h = decoded.height();
-            if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                to_rgba_scaler = Some(scaling::Context::get(
-                    src_fmt,
-                    src_w,
-                    src_h,
-                    ffmpeg_next::format::Pixel::RGBA64LE,
-                    out_w,
-                    out_h,
-                    scaling::Flags::BILINEAR,
-                )?);
-                to_rgba_src = Some((src_fmt, src_w, src_h));
+
+            if let Some(stab) = stabilizer {
+                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
+                    to_rgba_scaler = Some(scaling::Context::get(
+                        src_fmt,
+                        src_w,
+                        src_h,
+                        ffmpeg_next::format::Pixel::RGBA64LE,
+                        src_w,
+                        src_h,
+                        scaling::Flags::BILINEAR,
+                    )?);
+                    src_rgba_frame =
+                        Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
+                    to_rgba_src = Some((src_fmt, src_w, src_h));
+                }
+
+                let src_frame = src_rgba_frame.as_mut().unwrap();
+                to_rgba_scaler
+                    .as_mut()
+                    .unwrap()
+                    .run(&decoded, src_frame)?;
+                copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+
+                let frame_ts_us = decoded
+                    .timestamp()
+                    .map(|ts| {
+                        let us = ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                        let base = *first_pts_us.get_or_insert(us);
+                        (us - base).max(0)
+                    })
+                    .unwrap_or_else(|| {
+                        ((frames_processed as f64 / fps_f64) * 1_000_000.0).round() as i64
+                    });
+
+                stab.stabilize_rgba16(
+                    frame_ts_us,
+                    frames_processed,
+                    &mut src_rgba_buf,
+                    (src_w, src_h),
+                    &mut out_rgba_buf,
+                    (out_w, out_h),
+                )?;
+
+                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_config)?;
+
+                if config.output.side_by_side {
+                    if src_w == out_w && src_h == out_h {
+                        overlay_left_half_rgba16(&src_rgba_buf, &mut out_rgba_buf, out_w, out_h);
+                    } else {
+                        if raw_sbs_src != Some((src_fmt, src_w, src_h)) {
+                            raw_sbs_scaler = Some(scaling::Context::get(
+                                src_fmt,
+                                src_w,
+                                src_h,
+                                ffmpeg_next::format::Pixel::RGBA64LE,
+                                out_w,
+                                out_h,
+                                scaling::Flags::BILINEAR,
+                            )?);
+                            raw_sbs_src = Some((src_fmt, src_w, src_h));
+                        }
+                        raw_sbs_scaler
+                            .as_mut()
+                            .unwrap()
+                            .run(&decoded, &mut raw_sbs_frame)?;
+                        copy_frame_to_rgba16_buf(&raw_sbs_frame, out_w, out_h, &mut raw_sbs_buf);
+                        overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
+                    }
+                }
+            } else {
+                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
+                    to_rgba_scaler = Some(scaling::Context::get(
+                        src_fmt,
+                        src_w,
+                        src_h,
+                        ffmpeg_next::format::Pixel::RGBA64LE,
+                        out_w,
+                        out_h,
+                        scaling::Flags::BILINEAR,
+                    )?);
+                    to_rgba_src = Some((src_fmt, src_w, src_h));
+                }
+
+                to_rgba_scaler
+                    .as_mut()
+                    .unwrap()
+                    .run(&decoded, &mut out_rgba_frame)?;
+
+                copy_frame_to_rgba16_buf(&out_rgba_frame, out_w, out_h, &mut out_rgba_buf);
+                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
             }
 
-            to_rgba_scaler
-                .as_mut()
-                .unwrap()
-                .run(&decoded, &mut rgba_frame)?;
+            copy_rgba16_buf_to_frame(&out_rgba_buf, out_w, out_h, &mut out_rgba_frame);
 
-            copy_frame_to_rgba16_buf(&rgba_frame, out_w, out_h, &mut rgba_buf);
-            pipeline.process_rgba16(&mut rgba_buf, out_w, out_h, config)?;
-            copy_rgba16_buf_to_frame(&rgba_buf, out_w, out_h, &mut rgba_frame);
-
-            to_yuv_scaler.run(&rgba_frame, &mut yuv_frame)?;
+            to_yuv_scaler.run(&out_rgba_frame, &mut yuv_frame)?;
 
             let mut pts = decoded
                 .timestamp()
@@ -439,6 +543,7 @@ pub fn transcode_video(
         height: out_h,
         encoder_name,
         colour_backend: pipeline.backend(),
+        stabilized: stabilizer.is_some(),
         elapsed_secs: start.elapsed().as_secs_f64(),
     })
 }
@@ -461,8 +566,86 @@ pub fn transcode_video(
     _output: &Path,
     _config: &ProcessingConfig,
     _pipeline: &mut ColourPipeline,
+    _stabilizer: Option<&Stabilizer>,
 ) -> Result<ProcessSummary> {
     Err(ReefShaderError::Message(
         "Built without ffmpeg feature".to_string(),
     ))
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::config::ProcessingConfig;
+    use crate::process_video;
+    use crate::video::{init_ffmpeg, probe_video};
+
+    fn test_file(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_files")
+            .join(name)
+    }
+
+    #[test]
+    fn transcode_wobbegong_with_stabilization() {
+        init_ffmpeg().unwrap();
+        let input = test_file("wobbegong.mp4");
+        let output = std::env::temp_dir().join("reefshader_test_wobbegong_stab.mp4");
+        let _ = std::fs::remove_file(&output);
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gyroflow.enabled = true;
+        cfg.encode.codec = Some("libx264".to_string());
+
+        let summary = process_video(&input, &output, &cfg).unwrap();
+        assert!(summary.stabilized);
+        assert_eq!(summary.width, 640);
+        assert_eq!(summary.height, 480);
+        assert!(summary.frames_processed >= 350);
+
+        let out_meta = probe_video(&output).unwrap();
+        assert_eq!(out_meta.width, 640);
+        assert_eq!(out_meta.height, 480);
+
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn process_video_errors_without_imu_when_gyroflow_enabled() {
+        init_ffmpeg().unwrap();
+        let src = test_file("wobbegong.mp4");
+        let no_imu = std::env::temp_dir().join("reefshader_test_video_no_imu_in.mp4");
+        let output = std::env::temp_dir().join("reefshader_test_video_no_imu_out.mp4");
+        let _ = std::fs::remove_file(&no_imu);
+        let _ = std::fs::remove_file(&output);
+
+        // Produce a valid MP4 without IMU/data tracks.
+        let mut strip_cfg = ProcessingConfig::default();
+        strip_cfg.force_cpu = true;
+        strip_cfg.gyroflow.enabled = false;
+        strip_cfg.scaling.enabled = true;
+        strip_cfg.scaling.width = Some(160);
+        strip_cfg.encode.codec = Some("libx264".to_string());
+        process_video(&src, &no_imu, &strip_cfg).unwrap();
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gyroflow.enabled = true;
+
+        let err = process_video(&no_imu, &output, &cfg)
+            .expect_err("process_video must fail when gyroflow is enabled and input has no IMU");
+        assert!(
+            matches!(
+                err,
+                crate::error::ReefShaderError::Gyroflow(_)
+                    | crate::error::ReefShaderError::Message(_)
+            ),
+            "expected Gyroflow/missing-IMU error, got: {err:?}"
+        );
+
+        let _ = std::fs::remove_file(&no_imu);
+        let _ = std::fs::remove_file(&output);
+    }
 }
