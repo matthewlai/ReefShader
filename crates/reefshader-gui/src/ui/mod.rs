@@ -2,6 +2,7 @@ mod config_panel;
 mod file_panel;
 mod preview_panel;
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,11 +11,15 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use reefshader_core::colour::ColourBackend;
 use reefshader_core::config::ProcessingConfig;
+use reefshader_core::preview::PreviewFrame;
 use reefshader_core::video::{EncoderInfo, VideoMetadata, available_encoders};
 
+const PREFETCH_BUFFER_FRAMES: usize = 4;
+
 use crate::state::{
-    FileEntry, FileStatus, PersistedState, PreviewMode, STORAGE_KEY, collect_videos_in_dir,
-    common_path_prefix, is_supported_video, resolve_output_path,
+    ClipLook, FileEntry, FileStatus, GlobalExportConfig, PersistedState, PreviewMode, STORAGE_KEY,
+    build_processing_config, collect_videos_in_dir, common_path_prefix, is_supported_video,
+    resolve_output_path,
 };
 use crate::ui::preview_panel::BatchProgressView;
 use crate::worker::{WorkerCommand, WorkerEvent, WorkerHandle};
@@ -37,10 +42,9 @@ pub struct ReefShaderApp {
     files: Vec<FileEntry>,
     active_index: Option<usize>,
     output_dir: String,
-    config: ProcessingConfig,
+    global_export: GlobalExportConfig,
     preview_mode: PreviewMode,
     split_position: f32,
-    advanced_options: bool,
 
     metadata: Option<VideoMetadata>,
     colour_backend: Option<ColourBackend>,
@@ -49,15 +53,21 @@ pub struct ReefShaderApp {
     original_tex: Option<TextureHandle>,
     last_process_ms: Option<f64>,
     last_frame_dims: Option<(u32, u32)>,
+    last_colour_gains: Option<[f32; 3]>,
+    last_colour_mins: Option<[f32; 3]>,
+    last_colour_maxs: Option<[f32; 3]>,
     viewport_size: (u32, u32),
 
     is_playing: bool,
     frame_in_flight: bool,
-    next_frame_at: Option<Instant>,
+    playback_eof_reached: bool,
+    next_present_at: Option<Instant>,
+    pending_frames: VecDeque<PreviewFrame>,
     current_time_secs: f64,
     current_frame_index: usize,
 
     error_message: Option<String>,
+    status_message: Option<String>,
     batch: Option<BatchRuntime>,
 }
 
@@ -69,11 +79,15 @@ impl ReefShaderApp {
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
 
+        let mut clip_looks = persisted.clip_looks;
         let files: Vec<FileEntry> = persisted
             .opened_files
             .into_iter()
             .filter(|p| p.is_file())
-            .map(FileEntry::new)
+            .map(|p| {
+                let look = clip_looks.remove(&p).unwrap_or_default();
+                FileEntry::with_look(p, look)
+            })
             .collect();
 
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
@@ -85,10 +99,9 @@ impl ReefShaderApp {
             files,
             active_index: None,
             output_dir: persisted.output_dir,
-            config: persisted.config,
+            global_export: persisted.global_export,
             preview_mode: persisted.preview_mode,
             split_position: persisted.split_position.clamp(0.02, 0.98),
-            advanced_options: persisted.advanced_options,
             metadata: None,
             colour_backend: None,
             lens_profile_name: None,
@@ -96,13 +109,19 @@ impl ReefShaderApp {
             original_tex: None,
             last_process_ms: None,
             last_frame_dims: None,
+            last_colour_gains: None,
+            last_colour_mins: None,
+            last_colour_maxs: None,
             viewport_size: (1280, 720),
             is_playing: false,
             frame_in_flight: false,
-            next_frame_at: None,
+            playback_eof_reached: false,
+            next_present_at: None,
+            pending_frames: VecDeque::new(),
             current_time_secs: 0.0,
             current_frame_index: 0,
             error_message: None,
+            status_message: None,
             batch: None,
         };
 
@@ -134,16 +153,91 @@ impl ReefShaderApp {
         }
     }
 
-    fn remove_active_file(&mut self) {
-        let Some(idx) = self.active_index else {
-            return;
-        };
-        if idx >= self.files.len() {
-            return;
-        }
-        self.files.remove(idx);
+    fn active_processing_config(&self) -> ProcessingConfig {
+        let look = self
+            .active_index
+            .and_then(|idx| self.files.get(idx))
+            .map(|f| &f.look)
+            .cloned()
+            .unwrap_or_default();
+        build_processing_config(&look, &self.global_export)
+    }
+
+    fn stop_playback(&mut self) {
         self.is_playing = false;
-        self.next_frame_at = None;
+        self.next_present_at = None;
+        self.playback_eof_reached = false;
+        self.pending_frames.clear();
+    }
+
+    fn present_frame(&mut self, ctx: &egui::Context, frame: PreviewFrame) {
+        self.current_time_secs = frame.frame_time_secs;
+        self.current_frame_index = frame.frame_index;
+        self.last_process_ms = Some(frame.process_ms);
+        self.last_frame_dims = Some((frame.width, frame.height));
+        self.last_colour_gains = Some(frame.colour_gains);
+        self.last_colour_mins = Some(frame.colour_mins);
+        self.last_colour_maxs = Some(frame.colour_maxs);
+        if frame.lens_profile_name.is_some() {
+            self.lens_profile_name = frame.lens_profile_name;
+        }
+
+        let proc_img = ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.processed_rgba8,
+        );
+        let orig_img = ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.original_rgba8,
+        );
+
+        match &mut self.processed_tex {
+            Some(tex) => tex.set(proc_img, TextureOptions::LINEAR),
+            None => {
+                self.processed_tex = Some(ctx.load_texture(
+                    "preview_processed",
+                    proc_img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        match &mut self.original_tex {
+            Some(tex) => tex.set(orig_img, TextureOptions::LINEAR),
+            None => {
+                self.original_tex = Some(ctx.load_texture(
+                    "preview_original",
+                    orig_img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    fn frame_duration(&self) -> Duration {
+        let fps = self
+            .metadata
+            .as_ref()
+            .map(|m| m.fps.max(1.0))
+            .unwrap_or(30.0);
+        Duration::from_secs_f64(1.0 / fps)
+    }
+
+    fn remove_checked_files(&mut self) {
+        let prev_active_idx = self.active_index;
+        let prev_active_path = prev_active_idx
+            .and_then(|idx| self.files.get(idx))
+            .map(|f| f.path.clone());
+
+        self.files.retain(|f| !f.export_enabled);
+
+        if let Some(active_path) = prev_active_path {
+            if let Some(new_idx) = self.files.iter().position(|f| f.path == active_path) {
+                self.active_index = Some(new_idx);
+                return;
+            }
+        }
+
+        self.stop_playback();
         if self.files.is_empty() {
             self.active_index = None;
             self.metadata = None;
@@ -152,30 +246,33 @@ impl ReefShaderApp {
             self.original_tex = None;
             self.last_process_ms = None;
             self.last_frame_dims = None;
+            self.last_colour_gains = None;
+            self.last_colour_mins = None;
+            self.last_colour_maxs = None;
             self.current_time_secs = 0.0;
             self.current_frame_index = 0;
             self.worker.send(WorkerCommand::UnloadVideo);
         } else {
-            let next_idx = idx.min(self.files.len() - 1);
+            let next_idx = prev_active_idx.unwrap_or(0).min(self.files.len() - 1);
             self.select_preview_index(next_idx);
         }
     }
 
     fn select_preview_index(&mut self, idx: usize) {
-        let Some(entry) = self.files.get(idx) else {
+        let Some(path) = self.files.get(idx).map(|e| e.path.clone()) else {
             return;
         };
         self.active_index = Some(idx);
-        self.is_playing = false;
-        self.next_frame_at = None;
+        self.stop_playback();
         self.error_message = None;
         self.lens_profile_name = None;
         self.current_time_secs = 0.0;
         self.current_frame_index = 0;
         self.frame_in_flight = true;
+        let config = self.active_processing_config();
         self.worker.send(WorkerCommand::LoadVideo {
-            path: entry.path.clone(),
-            config: self.config.clone(),
+            path,
+            config,
             max_preview_size: self.viewport_size,
         });
     }
@@ -186,15 +283,15 @@ impl ReefShaderApp {
         }
         self.error_message = None;
         self.frame_in_flight = true;
+        let config = self.active_processing_config();
         self.worker.send(WorkerCommand::ReprocessCurrent {
-            config: self.config.clone(),
+            config,
             max_preview_size: self.viewport_size,
         });
     }
 
     fn start_batch_export(&mut self) {
-        self.is_playing = false;
-        self.next_frame_at = None;
+        self.stop_playback();
         self.error_message = None;
 
         let all_paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
@@ -205,7 +302,8 @@ impl ReefShaderApp {
             if entry.export_enabled {
                 entry.status = FileStatus::Queued;
                 let out = resolve_output_path(&entry.path, &prefix, &self.output_dir);
-                jobs.push((idx, entry.path.clone(), out));
+                let cfg = build_processing_config(&entry.look, &self.global_export);
+                jobs.push((idx, entry.path.clone(), out, cfg));
             }
         }
 
@@ -226,11 +324,7 @@ impl ReefShaderApp {
             fps: 0.0,
         });
 
-        self.worker.send(WorkerCommand::StartBatch {
-            jobs,
-            config: self.config.clone(),
-            cancel,
-        });
+        self.worker.send(WorkerCommand::StartBatch { jobs, cancel });
     }
 
     fn handle_worker_events(&mut self, ctx: &egui::Context) {
@@ -245,64 +339,49 @@ impl ReefShaderApp {
                 }
                 WorkerEvent::FrameReady(frame) => {
                     self.frame_in_flight = false;
-                    self.current_time_secs = frame.frame_time_secs;
-                    self.current_frame_index = frame.frame_index;
-                    self.last_process_ms = Some(frame.process_ms);
-                    self.last_frame_dims = Some((frame.width, frame.height));
-                    if frame.lens_profile_name.is_some() {
-                        self.lens_profile_name = frame.lens_profile_name;
-                    }
-
-                    let proc_img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.processed_rgba8,
-                    );
-                    let orig_img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.original_rgba8,
-                    );
-
-                    match &mut self.processed_tex {
-                        Some(tex) => tex.set(proc_img, TextureOptions::LINEAR),
-                        None => {
-                            self.processed_tex = Some(ctx.load_texture(
-                                "preview_processed",
-                                proc_img,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                    match &mut self.original_tex {
-                        Some(tex) => tex.set(orig_img, TextureOptions::LINEAR),
-                        None => {
-                            self.original_tex = Some(ctx.load_texture(
-                                "preview_original",
-                                orig_img,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-
                     if self.is_playing {
-                        if let Some(meta) = &self.metadata {
-                            let frame_dt = Duration::from_secs_f64(1.0 / meta.fps.max(1.0));
-                            self.next_frame_at = Some(Instant::now() + frame_dt);
+                        if self.next_present_at.is_none() {
+                            self.present_frame(ctx, frame);
+                            self.next_present_at = Some(Instant::now() + self.frame_duration());
+                        } else {
+                            self.pending_frames.push_back(frame);
                         }
+                        ctx.request_repaint();
+                    } else {
+                        self.present_frame(ctx, frame);
                     }
+                }
+                WorkerEvent::FrameAnalyzed(fixed) => {
+                    if let Some(entry) = self.active_index.and_then(|i| self.files.get_mut(i)) {
+                        entry.look.colour_norm.fixed = Some(fixed);
+                    }
+                    self.request_reprocess();
+                }
+                WorkerEvent::SnapshotSaved {
+                    output_path,
+                    width,
+                    height,
+                } => {
+                    self.status_message = Some(format!(
+                        "Saved snapshot ({width}×{height}) → {}",
+                        output_path.display()
+                    ));
                 }
                 WorkerEvent::PlaybackEof => {
                     self.frame_in_flight = false;
-                    self.is_playing = false;
-                    self.next_frame_at = None;
-                    if let Some(meta) = &self.metadata {
-                        self.current_time_secs = meta.duration_ms / 1000.0;
-                        self.current_frame_index = meta.frame_count;
+                    if self.is_playing && !self.pending_frames.is_empty() {
+                        self.playback_eof_reached = true;
+                    } else {
+                        self.stop_playback();
+                        if let Some(meta) = &self.metadata {
+                            self.current_time_secs = meta.duration_ms / 1000.0;
+                            self.current_frame_index = meta.frame_count;
+                        }
                     }
                 }
                 WorkerEvent::PreviewError { message } => {
                     self.frame_in_flight = false;
-                    self.is_playing = false;
-                    self.next_frame_at = None;
+                    self.stop_playback();
                     self.error_message = Some(message);
                 }
                 WorkerEvent::BatchFileStarted { index, input } => {
@@ -406,59 +485,110 @@ impl ReefShaderApp {
     }
 
     fn drive_playback(&mut self, ctx: &egui::Context) {
-        if !self.is_playing || self.batch.is_some() || self.frame_in_flight {
+        if !self.is_playing || self.batch.is_some() {
             return;
         }
         let now = Instant::now();
-        if let Some(due) = self.next_frame_at {
-            if now < due {
+        let frame_dt = self.frame_duration();
+
+        if let Some(due) = self.next_present_at {
+            if now >= due {
+                if let Some(frame) = self.pending_frames.pop_front() {
+                    self.present_frame(ctx, frame);
+                    let next_due = due + frame_dt;
+                    // If the buffer ran dry on a slow keyframe, pace from `now + frame_dt`
+                    // rather than `now` so we never burst back-to-back fast frames.
+                    let scheduled = if next_due < now {
+                        now + frame_dt
+                    } else {
+                        next_due
+                    };
+                    self.next_present_at = Some(scheduled);
+                    ctx.request_repaint_after(scheduled.saturating_duration_since(now));
+                } else if self.playback_eof_reached {
+                    self.stop_playback();
+                    if let Some(meta) = &self.metadata {
+                        self.current_time_secs = meta.duration_ms / 1000.0;
+                        self.current_frame_index = meta.frame_count;
+                    }
+                    return;
+                }
+            } else {
                 ctx.request_repaint_after(due - now);
-                return;
             }
         }
-        self.frame_in_flight = true;
-        self.worker.send(WorkerCommand::NextFrame {
-            config: self.config.clone(),
-            max_preview_size: self.viewport_size,
-            streaming: true,
-        });
+
+        if !self.frame_in_flight
+            && !self.playback_eof_reached
+            && self.pending_frames.len() < PREFETCH_BUFFER_FRAMES
+        {
+            self.frame_in_flight = true;
+            let config = self.active_processing_config();
+            self.worker.send(WorkerCommand::NextFrame {
+                config,
+                max_preview_size: self.viewport_size,
+                streaming: true,
+            });
+        }
     }
 
     fn toggle_play(&mut self) {
         if self.metadata.is_none() || self.batch.is_some() {
             return;
         }
-        self.is_playing = !self.is_playing;
-        if self.is_playing {
+        if !self.is_playing {
+            self.is_playing = true;
+            self.playback_eof_reached = false;
+            self.pending_frames.clear();
             let at_end = self
                 .metadata
                 .as_ref()
                 .is_some_and(|m| self.current_time_secs >= (m.duration_ms / 1000.0) - 0.05);
             if at_end {
+                self.next_present_at = None;
                 self.frame_in_flight = true;
+                let config = self.active_processing_config();
                 self.worker.send(WorkerCommand::Seek {
                     time_secs: 0.0,
-                    config: self.config.clone(),
+                    config,
                     max_preview_size: self.viewport_size,
                 });
             } else {
-                self.next_frame_at = Some(Instant::now());
+                self.next_present_at = Some(Instant::now() + self.frame_duration());
             }
         } else {
-            self.next_frame_at = None;
+            let had_buffered = !self.pending_frames.is_empty();
+            self.stop_playback();
+            if had_buffered {
+                // Re-sync the decoder to the frame currently shown on screen so tweaking sliders
+                // while paused reprocesses this exact frame.
+                self.frame_in_flight = true;
+                let config = self.active_processing_config();
+                self.worker.send(WorkerCommand::Seek {
+                    time_secs: self.current_time_secs,
+                    config,
+                    max_preview_size: self.viewport_size,
+                });
+            }
         }
     }
 }
 
 impl eframe::App for ReefShaderApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let clip_looks: HashMap<PathBuf, ClipLook> = self
+            .files
+            .iter()
+            .filter(|f| !f.look.is_default())
+            .map(|f| (f.path.clone(), f.look.clone()))
+            .collect();
         let state = PersistedState {
             opened_files: self.files.iter().map(|f| f.path.clone()).collect(),
             output_dir: self.output_dir.clone(),
-            config: self.config.clone(),
+            global_export: self.global_export.clone(),
+            clip_looks,
             preview_mode: self.preview_mode,
             split_position: self.split_position,
-            advanced_options: self.advanced_options,
         };
         if let Ok(json) = serde_json::to_string(&state) {
             storage.set_string(STORAGE_KEY, json);
@@ -492,20 +622,22 @@ impl eframe::App for ReefShaderApp {
                 self.toggle_play();
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && self.metadata.is_some() {
-                self.is_playing = false;
+                self.stop_playback();
                 self.frame_in_flight = true;
+                let config = self.active_processing_config();
                 self.worker.send(WorkerCommand::StepFrame {
                     delta: -1,
-                    config: self.config.clone(),
+                    config,
                     max_preview_size: self.viewport_size,
                 });
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) && self.metadata.is_some() {
-                self.is_playing = false;
+                self.stop_playback();
                 self.frame_in_flight = true;
+                let config = self.active_processing_config();
                 self.worker.send(WorkerCommand::StepFrame {
                     delta: 1,
-                    config: self.config.clone(),
+                    config,
                     max_preview_size: self.viewport_size,
                 });
             }
@@ -532,17 +664,26 @@ impl eframe::App for ReefShaderApp {
             })
             .inner;
 
-        // Right Panel: Processing & Encode Settings
-        let config_changed = egui::Panel::right("config_panel")
+        // Right Panel: Clip Settings + Global Export Settings
+        let checked_count = self.files.iter().filter(|f| f.export_enabled).count();
+        let active_look = self
+            .active_index
+            .and_then(|idx| self.files.get_mut(idx))
+            .map(|f| &mut f.look);
+        let config_actions = egui::Panel::right("config_panel")
             .resizable(true)
             .default_size(330.0)
             .min_size(260.0)
             .show(ui, |ui| {
                 config_panel::show_config_panel(
                     ui,
-                    &mut self.config,
+                    active_look,
+                    &mut self.global_export,
                     &self.available_encoders,
-                    &mut self.advanced_options,
+                    self.last_colour_gains,
+                    self.last_colour_mins,
+                    self.last_colour_maxs,
+                    checked_count,
                     is_exporting,
                 )
             })
@@ -575,7 +716,9 @@ impl eframe::App for ReefShaderApp {
                     self.current_frame_index,
                     self.last_process_ms,
                     self.last_frame_dims,
+                    self.global_export.output.side_by_side,
                     self.error_message.as_deref(),
+                    self.status_message.as_deref(),
                     &mut self.output_dir,
                     is_exporting,
                     batch_view.as_ref(),
@@ -589,8 +732,8 @@ impl eframe::App for ReefShaderApp {
         if !file_actions.add_paths.is_empty() {
             self.add_paths(file_actions.add_paths);
         }
-        if file_actions.remove_active {
-            self.remove_active_file();
+        if file_actions.remove_checked {
+            self.remove_checked_files();
         }
         if let Some(idx) = file_actions.select_preview_index {
             if self.active_index != Some(idx) {
@@ -600,33 +743,84 @@ impl eframe::App for ReefShaderApp {
         if preview_actions.dismiss_error {
             self.error_message = None;
         }
+        if preview_actions.dismiss_status {
+            self.status_message = None;
+        }
         if preview_actions.disable_gyroflow {
-            self.config.gyroflow.enabled = false;
+            if let Some(entry) = self.active_index.and_then(|i| self.files.get_mut(i)) {
+                entry.look.gyroflow.enabled = false;
+            }
             self.request_reprocess();
-        } else if config_changed {
+        } else if config_actions.analyze_current_frame {
+            if self.active_index.is_some() && !is_exporting {
+                self.error_message = None;
+                let config = self.active_processing_config();
+                self.worker.send(WorkerCommand::AnalyzeCurrentFrame {
+                    config,
+                    max_preview_size: self.viewport_size,
+                });
+            }
+        } else if config_actions.preview_changed {
             self.request_reprocess();
+        }
+        if config_actions.apply_look_to_checked {
+            if let Some(src_look) = self
+                .active_index
+                .and_then(|i| self.files.get(i))
+                .map(|f| f.look.clone())
+            {
+                let mut count = 0usize;
+                for entry in &mut self.files {
+                    if entry.export_enabled {
+                        entry.look = src_look.clone();
+                        count += 1;
+                    }
+                }
+                self.status_message = Some(format!(
+                    "Applied clip settings to {count} checked clip{}.",
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        if let Some(output_path) = preview_actions.save_snapshot {
+            if let Some(input_path) = self
+                .active_index
+                .and_then(|idx| self.files.get(idx))
+                .map(|f| f.path.clone())
+            {
+                self.stop_playback();
+                self.error_message = None;
+                self.status_message = Some("Exporting full-resolution snapshot…".to_string());
+                let config = self.active_processing_config();
+                self.worker.send(WorkerCommand::SaveSnapshot {
+                    path: input_path,
+                    time_secs: self.current_time_secs,
+                    output_path,
+                    config,
+                });
+            }
         }
         if preview_actions.toggle_play {
             self.toggle_play();
         }
         if let Some(seek_secs) = preview_actions.seek_to_secs {
-            self.is_playing = false;
-            self.next_frame_at = None;
+            self.stop_playback();
             self.current_time_secs = seek_secs;
             self.frame_in_flight = true;
+            let config = self.active_processing_config();
             self.worker.send(WorkerCommand::Seek {
                 time_secs: seek_secs,
-                config: self.config.clone(),
+                config,
                 max_preview_size: self.viewport_size,
             });
         }
         if let Some(delta) = preview_actions.step_delta {
-            self.is_playing = false;
-            self.next_frame_at = None;
+            self.stop_playback();
             self.frame_in_flight = true;
+            let config = self.active_processing_config();
             self.worker.send(WorkerCommand::StepFrame {
                 delta,
-                config: self.config.clone(),
+                config,
                 max_preview_size: self.viewport_size,
             });
         }

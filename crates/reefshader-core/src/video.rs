@@ -334,7 +334,7 @@ fn copy_rgba16_buf_to_frame(
 }
 
 #[cfg(feature = "ffmpeg")]
-fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
+pub(crate) fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
     let half_u16s = (w / 2) * 4;
@@ -455,9 +455,12 @@ pub fn transcode_video_with_progress(
         let medium = ist.parameters().medium();
 
         if ist_idx == best_video_idx {
-            let dec = codec::context::Context::from_parameters(ist.parameters())?
-                .decoder()
-                .video()?;
+            let mut dec_ctx = codec::context::Context::from_parameters(ist.parameters())?;
+            dec_ctx.set_threading(ffmpeg_next::threading::Config {
+                kind: ffmpeg_next::threading::Type::Frame,
+                count: 0,
+            });
+            let dec = dec_ctx.decoder().video()?;
             let (out_w, out_h) = compute_output_dimensions(dec.width(), dec.height(), config)?;
 
             let fps_rational = stream_frame_rate(&ist, input)?;

@@ -5,9 +5,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use reefshader_core::colour::{ColourBackend, ColourPipeline};
-use reefshader_core::config::ProcessingConfig;
+use reefshader_core::config::{FixedColourNorm, ProcessingConfig};
 use reefshader_core::error::ReefShaderError;
-use reefshader_core::preview::{PreviewFrame, PreviewSession};
+use reefshader_core::preview::{PreviewFrame, PreviewSession, export_snapshot_png};
 use reefshader_core::video::{ProcessSummary, TranscodeProgress, VideoMetadata};
 
 #[derive(Debug)]
@@ -36,10 +36,19 @@ pub enum WorkerCommand {
         config: ProcessingConfig,
         max_preview_size: (u32, u32),
     },
+    AnalyzeCurrentFrame {
+        config: ProcessingConfig,
+        max_preview_size: (u32, u32),
+    },
+    SaveSnapshot {
+        path: PathBuf,
+        time_secs: f64,
+        output_path: PathBuf,
+        config: ProcessingConfig,
+    },
     UnloadVideo,
     StartBatch {
-        jobs: Vec<(usize, PathBuf, PathBuf)>,
-        config: ProcessingConfig,
+        jobs: Vec<(usize, PathBuf, PathBuf, ProcessingConfig)>,
         cancel: Arc<AtomicBool>,
     },
     Shutdown,
@@ -52,6 +61,12 @@ pub enum WorkerEvent {
         colour_backend: ColourBackend,
     },
     FrameReady(PreviewFrame),
+    FrameAnalyzed(FixedColourNorm),
+    SnapshotSaved {
+        output_path: PathBuf,
+        width: u32,
+        height: u32,
+    },
     PlaybackEof,
     PreviewError {
         message: String,
@@ -445,16 +460,75 @@ fn handle_command(
                 ),
             }
         }
+        WorkerCommand::AnalyzeCurrentFrame {
+            config,
+            max_preview_size,
+        } => {
+            let Some(sess) = session.as_mut() else {
+                return;
+            };
+            match ensure_pipeline(pipeline_slot, config.force_cpu) {
+                Ok(pipeline) => {
+                    match sess.analyze_current_frame(&config, pipeline, max_preview_size) {
+                        Ok(fixed) => send_event(evt_tx, ctx, WorkerEvent::FrameAnalyzed(fixed)),
+                        Err(err) => send_event(
+                            evt_tx,
+                            ctx,
+                            WorkerEvent::PreviewError {
+                                message: err.to_string(),
+                            },
+                        ),
+                    }
+                }
+                Err(err) => send_event(
+                    evt_tx,
+                    ctx,
+                    WorkerEvent::PreviewError {
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        }
+        WorkerCommand::SaveSnapshot {
+            path,
+            time_secs,
+            output_path,
+            config,
+        } => match ensure_pipeline(pipeline_slot, config.force_cpu) {
+            Ok(pipeline) => {
+                match export_snapshot_png(&path, time_secs, &output_path, &config, pipeline) {
+                    Ok((width, height)) => send_event(
+                        evt_tx,
+                        ctx,
+                        WorkerEvent::SnapshotSaved {
+                            output_path,
+                            width,
+                            height,
+                        },
+                    ),
+                    Err(err) => send_event(
+                        evt_tx,
+                        ctx,
+                        WorkerEvent::PreviewError {
+                            message: format!("Snapshot failed: {err}"),
+                        },
+                    ),
+                }
+            }
+            Err(err) => send_event(
+                evt_tx,
+                ctx,
+                WorkerEvent::PreviewError {
+                    message: format!("Snapshot failed: {err}"),
+                },
+            ),
+        },
         WorkerCommand::UnloadVideo => {
             *session = None;
         }
-        WorkerCommand::StartBatch {
-            jobs,
-            config,
-            cancel,
-        } => {
+        WorkerCommand::StartBatch { jobs, cancel } => {
             let mut batch_cancelled = false;
-            for (index, input, output) in jobs {
+            for (index, input, output, config) in jobs {
                 if cancel.load(Ordering::Relaxed) {
                     batch_cancelled = true;
                     break;

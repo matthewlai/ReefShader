@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{ColourNormConfig, ProcessingConfig};
+use crate::config::{ColourNormConfig, FixedColourNorm, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
 
@@ -27,16 +27,43 @@ struct ShaderParams {
     gains: [f32; 4],
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ColourState {
     prev_mins: Option<[f32; 3]>,
     prev_maxs: Option<[f32; 3]>,
+    last_mins: [f32; 3],
+    last_maxs: [f32; 3],
+    last_gains: [f32; 3],
+}
+
+impl Default for ColourState {
+    fn default() -> Self {
+        Self {
+            prev_mins: None,
+            prev_maxs: None,
+            last_mins: [0.0; 3],
+            last_maxs: [1.0; 3],
+            last_gains: [1.0; 3],
+        }
+    }
 }
 
 impl ColourState {
     pub fn reset(&mut self) {
         self.prev_mins = None;
         self.prev_maxs = None;
+    }
+
+    pub fn last_mins(&self) -> [f32; 3] {
+        self.last_mins
+    }
+
+    pub fn last_maxs(&self) -> [f32; 3] {
+        self.last_maxs
+    }
+
+    pub fn last_gains(&self) -> [f32; 3] {
+        self.last_gains
     }
 }
 
@@ -97,6 +124,18 @@ impl ColourPipeline {
 
     pub fn reset_temporal_state(&mut self) {
         self.state.reset();
+    }
+
+    pub fn last_mins(&self) -> [f32; 3] {
+        self.state.last_mins()
+    }
+
+    pub fn last_maxs(&self) -> [f32; 3] {
+        self.state.last_maxs()
+    }
+
+    pub fn last_gains(&self) -> [f32; 3] {
+        self.state.last_gains()
     }
 
     /// Processes a tightly-packed `RGBA64LE` frame (`width * height * 4` `u16`s) in place.
@@ -163,7 +202,7 @@ fn compute_mins_and_gains(
     total_samples: u32,
     cfg: &ColourNormConfig,
     state: &mut ColourState,
-) -> Result<([f32; 3], [f32; 3])> {
+) -> Result<([f32; 3], [f32; 3], [f32; 3])> {
     if !cfg.temporal_smoothing.is_finite() || !(0.0..1.0).contains(&cfg.temporal_smoothing) {
         return Err(ReefShaderError::Message(format!(
             "temporal_smoothing must be in [0.0, 1.0), got {}",
@@ -213,7 +252,40 @@ fn compute_mins_and_gains(
         gains[c] = (span / range).min(cfg.max_gain);
     }
 
-    Ok((curr_mins, gains))
+    Ok((curr_mins, curr_maxs, gains))
+}
+
+fn compute_fixed_mins_and_gains(
+    fixed: FixedColourNorm,
+    cfg: &ColourNormConfig,
+) -> Result<([f32; 3], [f32; 3], [f32; 3])> {
+    if !cfg.blackpoint.is_finite()
+        || !cfg.whitepoint.is_finite()
+        || cfg.whitepoint <= cfg.blackpoint
+    {
+        return Err(ReefShaderError::Message(format!(
+            "whitepoint ({}) must be greater than blackpoint ({})",
+            cfg.whitepoint, cfg.blackpoint
+        )));
+    }
+    let span = cfg.whitepoint - cfg.blackpoint;
+    let mut gains = [1.0f32; 3];
+    for c in 0..3 {
+        if !fixed.mins[c].is_finite() || !fixed.maxs[c].is_finite() {
+            return Err(ReefShaderError::Message(format!(
+                "fixed colour_norm channel {c} bounds must be finite (got {}..{})",
+                fixed.mins[c], fixed.maxs[c]
+            )));
+        }
+        if fixed.maxs[c] <= fixed.mins[c] {
+            return Err(ReefShaderError::Message(format!(
+                "fixed colour_norm channel {c} max ({}) must be greater than min ({})",
+                fixed.maxs[c], fixed.mins[c]
+            )));
+        }
+        gains[c] = span / (fixed.maxs[c] - fixed.mins[c]).max(1e-6);
+    }
+    Ok((fixed.mins, fixed.maxs, gains))
 }
 
 pub fn process_rgba16_cpu(
@@ -227,47 +299,54 @@ pub fn process_rgba16_cpu(
     let h = height as usize;
     let norm = &config.colour_norm;
 
-    let (mins, gains) = if norm.enabled {
-        if norm.downsample_win == 0 {
-            return Err(ReefShaderError::Message(
-                "colour_norm.downsample_win must be greater than 0".to_string(),
-            ));
-        }
-        let win = norm.downsample_win as usize;
-        let ds_w = w.div_ceil(win);
-        let ds_h = h.div_ceil(win);
-        let mut hist = [0u32; HIST_LEN];
-        let block_area = (win * win) as f32;
-        let inv_65535 = 1.0 / 65535.0;
-        let bin_scale = (HIST_BINS - 1) as f32;
+    let (mins, maxs, gains) = if norm.enabled {
+        if let Some(fixed) = norm.fixed {
+            compute_fixed_mins_and_gains(fixed, norm)?
+        } else {
+            if norm.downsample_win == 0 {
+                return Err(ReefShaderError::Message(
+                    "colour_norm.downsample_win must be greater than 0".to_string(),
+                ));
+            }
+            let win = norm.downsample_win as usize;
+            let ds_w = w.div_ceil(win);
+            let ds_h = h.div_ceil(win);
+            let mut hist = [0u32; HIST_LEN];
+            let block_area = (win * win) as f32;
+            let inv_65535 = 1.0 / 65535.0;
+            let bin_scale = (HIST_BINS - 1) as f32;
 
-        for by in 0..ds_h {
-            let base_y = by * win;
-            for bx in 0..ds_w {
-                let base_x = bx * win;
-                let mut sum = [0.0f32; 3];
-                for dy in 0..win {
-                    let cy = (base_y + dy).min(h - 1);
-                    for dx in 0..win {
-                        let cx = (base_x + dx).min(w - 1);
-                        let off = (cy * w + cx) * 4;
-                        sum[0] += pixels[off] as f32 * inv_65535;
-                        sum[1] += pixels[off + 1] as f32 * inv_65535;
-                        sum[2] += pixels[off + 2] as f32 * inv_65535;
+            for by in 0..ds_h {
+                let base_y = by * win;
+                for bx in 0..ds_w {
+                    let base_x = bx * win;
+                    let mut sum = [0.0f32; 3];
+                    for dy in 0..win {
+                        let cy = (base_y + dy).min(h - 1);
+                        for dx in 0..win {
+                            let cx = (base_x + dx).min(w - 1);
+                            let off = (cy * w + cx) * 4;
+                            sum[0] += pixels[off] as f32 * inv_65535;
+                            sum[1] += pixels[off + 1] as f32 * inv_65535;
+                            sum[2] += pixels[off + 2] as f32 * inv_65535;
+                        }
+                    }
+                    for c in 0..3 {
+                        let avg = (sum[c] / block_area).clamp(0.0, 1.0);
+                        let bin = (avg * bin_scale).round() as usize;
+                        hist[c * HIST_BINS + bin.min(HIST_BINS - 1)] += 1;
                     }
                 }
-                for c in 0..3 {
-                    let avg = (sum[c] / block_area).clamp(0.0, 1.0);
-                    let bin = (avg * bin_scale).round() as usize;
-                    hist[c * HIST_BINS + bin.min(HIST_BINS - 1)] += 1;
-                }
             }
-        }
 
-        compute_mins_and_gains(&hist, (ds_w * ds_h) as u32, norm, state)?
+            compute_mins_and_gains(&hist, (ds_w * ds_h) as u32, norm, state)?
+        }
     } else {
-        ([0.0; 3], [1.0; 3])
+        ([0.0; 3], [1.0; 3], [1.0; 3])
     };
+    state.last_mins = mins;
+    state.last_maxs = maxs;
+    state.last_gains = gains;
 
     let inv_65535 = 1.0 / 65535.0;
     let half_w = w / 2;
@@ -587,41 +666,61 @@ impl GpuColourEngine {
             .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(pixels));
 
         if config.colour_norm.enabled {
-            self.ctx
-                .queue
-                .write_buffer(&bufs.params_buf, 0, bytemuck::bytes_of(&params));
-
-            let mut encoder =
+            if let Some(fixed) = config.colour_norm.fixed {
+                let (mins, maxs, gains) = compute_fixed_mins_and_gains(fixed, &config.colour_norm)?;
+                params.mins = [mins[0], mins[1], mins[2], 0.0];
+                params.gains = [gains[0], gains[1], gains[2], 1.0];
+                state.last_mins = mins;
+                state.last_maxs = maxs;
+                state.last_gains = gains;
+            } else {
                 self.ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("hist-encoder"),
-                    });
-            encoder.clear_buffer(&bufs.hist_buf, 0, None);
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hist-pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.hist_pipeline);
-                cpass.set_bind_group(0, &bufs.bind_group, &[]);
-                cpass.dispatch_workgroups(ds_width.div_ceil(16), ds_height.div_ceil(16), 1);
-            }
-            encoder.copy_buffer_to_buffer(
-                &bufs.hist_buf,
-                0,
-                &bufs.hist_staging,
-                0,
-                (HIST_LEN * std::mem::size_of::<u32>()) as u64,
-            );
-            self.ctx.queue.submit(Some(encoder.finish()));
+                    .queue
+                    .write_buffer(&bufs.params_buf, 0, bytemuck::bytes_of(&params));
 
-            let mut hist = [0u32; HIST_LEN];
-            self.read_buffer(&bufs.hist_staging, &mut hist)?;
-            let (mins, gains) =
-                compute_mins_and_gains(&hist, ds_width * ds_height, &config.colour_norm, state)?;
-            params.mins = [mins[0], mins[1], mins[2], 0.0];
-            params.gains = [gains[0], gains[1], gains[2], 1.0];
+                let mut encoder =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("hist-encoder"),
+                        });
+                encoder.clear_buffer(&bufs.hist_buf, 0, None);
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("hist-pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.hist_pipeline);
+                    cpass.set_bind_group(0, &bufs.bind_group, &[]);
+                    cpass.dispatch_workgroups(ds_width.div_ceil(16), ds_height.div_ceil(16), 1);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &bufs.hist_buf,
+                    0,
+                    &bufs.hist_staging,
+                    0,
+                    (HIST_LEN * std::mem::size_of::<u32>()) as u64,
+                );
+                self.ctx.queue.submit(Some(encoder.finish()));
+
+                let mut hist = [0u32; HIST_LEN];
+                self.read_buffer(&bufs.hist_staging, &mut hist)?;
+                let (mins, maxs, gains) = compute_mins_and_gains(
+                    &hist,
+                    ds_width * ds_height,
+                    &config.colour_norm,
+                    state,
+                )?;
+                params.mins = [mins[0], mins[1], mins[2], 0.0];
+                params.gains = [gains[0], gains[1], gains[2], 1.0];
+                state.last_mins = mins;
+                state.last_maxs = maxs;
+                state.last_gains = gains;
+            }
+        } else {
+            state.last_mins = [0.0; 3];
+            state.last_maxs = [1.0; 3];
+            state.last_gains = [1.0; 3];
         }
 
         self.ctx
@@ -711,15 +810,39 @@ mod tests {
         hist1[1000] = 10;
         hist1[HIST_BINS + 100] = 20;
         hist1[2 * HIST_BINS + 100] = 20;
-        let (mins1, _) = compute_mins_and_gains(&hist1, 20, &cfg, &mut state).unwrap();
+        let (mins1, _, _) = compute_mins_and_gains(&hist1, 20, &cfg, &mut state).unwrap();
 
         let mut hist2 = [0u32; HIST_LEN];
         hist2[2000] = 20;
         hist2[HIST_BINS + 2000] = 20;
         hist2[2 * HIST_BINS + 2000] = 20;
-        let (mins2, _) = compute_mins_and_gains(&hist2, 20, &cfg, &mut state).unwrap();
+        let (mins2, _, _) = compute_mins_and_gains(&hist2, 20, &cfg, &mut state).unwrap();
 
         assert!(mins2[0] > mins1[0]);
         assert!(mins2[0] < (2000.0 / 4095.0));
+    }
+
+    #[test]
+    fn fixed_colour_norm_applies_exact_bounds_and_records_metrics() {
+        let mut pixels = vec![16384u16, 16384, 16384, 65535]; // 0.25 grey
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gamma.enabled = false;
+        cfg.colour_norm.blackpoint = 0.0;
+        cfg.colour_norm.whitepoint = 1.0;
+        cfg.colour_norm.fixed = Some(FixedColourNorm {
+            mins: [0.0, 0.0, 0.0],
+            maxs: [0.5, 1.0, 2.0],
+        });
+
+        let mut pipeline = ColourPipeline::new(true).unwrap();
+        pipeline.process_rgba16(&mut pixels, 1, 1, &cfg).unwrap();
+
+        assert_eq!(pipeline.last_gains(), [2.0, 1.0, 0.5]);
+        assert_eq!(pipeline.last_mins(), [0.0, 0.0, 0.0]);
+        assert_eq!(pipeline.last_maxs(), [0.5, 1.0, 2.0]);
+        assert!((pixels[0] as f32 / 65535.0 - 0.5).abs() < 0.01);
+        assert!((pixels[1] as f32 / 65535.0 - 0.25).abs() < 0.01);
+        assert!((pixels[2] as f32 / 65535.0 - 0.125).abs() < 0.01);
     }
 }

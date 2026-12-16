@@ -11,7 +11,7 @@ use crate::state::{
 
 pub struct FilePanelActions {
     pub add_paths: Vec<PathBuf>,
-    pub remove_active: bool,
+    pub remove_checked: bool,
     pub select_preview_index: Option<usize>,
 }
 
@@ -19,7 +19,7 @@ impl Default for FilePanelActions {
     fn default() -> Self {
         Self {
             add_paths: Vec::new(),
-            remove_active: false,
+            remove_checked: false,
             select_preview_index: None,
         }
     }
@@ -116,11 +116,13 @@ pub fn show_file_panel(
                     actions.add_paths.extend(collect_videos_in_dir(&dir));
                 }
             }
+            let any_checked = files.iter().any(|f| f.export_enabled);
             if ui
-                .add_enabled(active_index.is_some(), egui::Button::new("Remove"))
+                .add_enabled(any_checked, egui::Button::new("Remove"))
+                .on_hover_text("Remove all checked files from the list")
                 .clicked()
             {
-                actions.remove_active = true;
+                actions.remove_checked = true;
             }
         });
     });
@@ -234,6 +236,22 @@ pub fn show_file_panel(
                                     )
                                     .on_hover_text("Cancelled");
                                 }
+                            }
+
+                            if entry.look.colour_norm.fixed.is_some() {
+                                ui.label(
+                                    RichText::new("fixed")
+                                        .small()
+                                        .color(Color32::from_rgb(230, 185, 95)),
+                                )
+                                .on_hover_text("Custom fixed RGB levels for this clip");
+                            } else if !entry.look.is_default() {
+                                ui.label(
+                                    RichText::new("•")
+                                        .strong()
+                                        .color(Color32::from_rgb(130, 195, 255)),
+                                )
+                                .on_hover_text("Custom per-clip settings");
                             }
                         });
                     });

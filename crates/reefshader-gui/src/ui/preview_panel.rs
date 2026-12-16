@@ -10,7 +10,9 @@ pub struct PreviewPanelActions {
     pub seek_to_secs: Option<f64>,
     pub step_delta: Option<i32>,
     pub dismiss_error: bool,
+    pub dismiss_status: bool,
     pub disable_gyroflow: bool,
+    pub save_snapshot: Option<PathBuf>,
     pub start_batch: bool,
     pub cancel_batch: bool,
     pub viewport_size: (u32, u32),
@@ -23,7 +25,9 @@ impl Default for PreviewPanelActions {
             seek_to_secs: None,
             step_delta: None,
             dismiss_error: false,
+            dismiss_status: false,
             disable_gyroflow: false,
+            save_snapshot: None,
             start_batch: false,
             cancel_batch: false,
             viewport_size: (1280, 720),
@@ -56,7 +60,9 @@ pub fn show_preview_panel(
     current_frame_index: usize,
     last_process_ms: Option<f64>,
     last_frame_dims: Option<(u32, u32)>,
+    side_by_side_export: bool,
     error_message: Option<&str>,
+    status_message: Option<&str>,
     output_dir: &mut String,
     is_exporting: bool,
     batch_progress: Option<&BatchProgressView>,
@@ -81,6 +87,33 @@ pub fn show_preview_panel(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(!is_exporting, |ui| {
+                let has_video = metadata.is_some();
+                if ui
+                    .add_enabled(has_video, egui::Button::new("Snapshot…"))
+                    .on_hover_text(if side_by_side_export {
+                        "Save full-resolution side-by-side PNG snapshot of current frame"
+                    } else {
+                        "Save full-resolution processed PNG snapshot of current frame"
+                    })
+                    .clicked()
+                {
+                    let stem = active_index
+                        .and_then(|idx| files.get(idx))
+                        .and_then(|f| f.path.file_stem())
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "snapshot".to_string());
+                    let suffix = if side_by_side_export { "_sbs" } else { "" };
+                    let default_name = format!("{stem}_frame_{current_frame_index:05}{suffix}.png");
+                    if let Some(save_path) = rfd::FileDialog::new()
+                        .set_title("Save Full-Resolution Snapshot")
+                        .set_file_name(default_name)
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                    {
+                        actions.save_snapshot = Some(save_path);
+                    }
+                }
+                ui.separator();
                 ui.selectable_value(preview_mode, PreviewMode::SplitWipe, "Split Wipe");
                 ui.selectable_value(preview_mode, PreviewMode::Original, "Original");
                 ui.selectable_value(preview_mode, PreviewMode::Processed, "Processed");
@@ -100,7 +133,31 @@ pub fn show_preview_panel(
 
     // Error banner
     if let Some(err) = error_message {
+        // Status banner (e.g. snapshot saved)
+    if let Some(status) = status_message {
         ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgb(24, 60, 38))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(75, 175, 110)))
+            .corner_radius(4.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(status)
+                            .color(Color32::from_rgb(210, 250, 220))
+                            .small(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            actions.dismiss_status = true;
+                        }
+                    });
+                });
+            });
+    }
+
+    ui.add_space(4.0);
         egui::Frame::new()
             .fill(Color32::from_rgb(75, 24, 24))
             .stroke(Stroke::new(1.0, Color32::from_rgb(200, 75, 75)))
@@ -122,6 +179,30 @@ pub fn show_preview_panel(
                                 actions.disable_gyroflow = true;
                                 actions.dismiss_error = true;
                             }
+                        }
+                    });
+                });
+            });
+    }
+
+    // Status banner (e.g. snapshot saved)
+    if let Some(status) = status_message {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgb(24, 60, 38))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(75, 175, 110)))
+            .corner_radius(4.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(status)
+                            .color(Color32::from_rgb(210, 250, 220))
+                            .small(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            actions.dismiss_status = true;
                         }
                     });
                 });

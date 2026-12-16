@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::colour::ColourPipeline;
-use crate::config::{GyroflowConfig, ProcessingConfig};
+use crate::config::{FixedColourNorm, GyroflowConfig, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
 use crate::stabilize::Stabilizer;
-use crate::video::{VideoMetadata, probe_video};
+use crate::video::{VideoMetadata, compute_output_dimensions, probe_video};
 
 #[derive(Debug, Clone)]
 pub struct PreviewFrame {
@@ -17,6 +17,9 @@ pub struct PreviewFrame {
     pub frame_index: usize,
     pub process_ms: f64,
     pub lens_profile_name: Option<String>,
+    pub colour_gains: [f32; 3],
+    pub colour_mins: [f32; 3],
+    pub colour_maxs: [f32; 3],
 }
 
 fn compute_preview_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -62,10 +65,34 @@ fn resize_rgba16(
 
 fn rgba16_to_rgba8(src: &[u16]) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
-    for (i, &v) in src.iter().enumerate() {
-        out[i] = if i % 4 == 3 { 255 } else { (v >> 8) as u8 };
+    for (dst, px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        dst[0] = (px[0] >> 8) as u8;
+        dst[1] = (px[1] >> 8) as u8;
+        dst[2] = (px[2] >> 8) as u8;
+        dst[3] = 255;
     }
     out
+}
+
+#[cfg(all(feature = "ffmpeg", target_os = "macos"))]
+fn try_attach_videotoolbox(dec_ctx: &mut ffmpeg_next::codec::context::Context) -> bool {
+    use std::ptr;
+    unsafe {
+        let mut hw_device_ctx: *mut ffmpeg_next::ffi::AVBufferRef = ptr::null_mut();
+        let ret = ffmpeg_next::ffi::av_hwdevice_ctx_create(
+            &mut hw_device_ctx,
+            ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        );
+        if ret < 0 || hw_device_ctx.is_null() {
+            return false;
+        }
+        (*dec_ctx.as_mut_ptr()).hw_device_ctx = ffmpeg_next::ffi::av_buffer_ref(hw_device_ctx);
+        ffmpeg_next::ffi::av_buffer_unref(&mut hw_device_ctx);
+        !(*dec_ctx.as_mut_ptr()).hw_device_ctx.is_null()
+    }
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -81,6 +108,7 @@ struct CachedRawFrame {
 struct CachedStabilizer {
     stabilizer: Stabilizer,
     config: GyroflowConfig,
+    src_size: (u32, u32),
     out_size: (u32, u32),
     force_cpu: bool,
 }
@@ -96,8 +124,10 @@ pub struct PreviewSession {
     first_pts_us: i64,
     decoder_eof_sent: bool,
     decoded_frame: ffmpeg_next::frame::Video,
+    sw_frame: ffmpeg_next::frame::Video,
+    target_preview_size: (u32, u32),
     to_rgba_scaler: Option<ffmpeg_next::software::scaling::Context>,
-    to_rgba_src: Option<(ffmpeg_next::format::Pixel, u32, u32)>,
+    to_rgba_key: Option<(ffmpeg_next::format::Pixel, u32, u32, u32, u32)>,
     src_rgba_frame: Option<ffmpeg_next::frame::Video>,
     cached_frame: Option<CachedRawFrame>,
     stabilizer: Option<CachedStabilizer>,
@@ -111,7 +141,7 @@ impl PreviewSession {
     pub fn open(path: &Path) -> Result<Self> {
         use ffmpeg_next::{Rational, Rescale, codec, format, frame, media};
 
-        let metadata = probe_video(path)?;
+        let mut metadata = probe_video(path)?;
         let ictx = format::input(path)?;
         let stream = ictx.streams().best(media::Type::Video).ok_or_else(|| {
             ReefShaderError::Message(format!("No video stream found in {}", path.display()))
@@ -126,9 +156,21 @@ impl PreviewSession {
             0
         };
 
-        let decoder = codec::context::Context::from_parameters(stream.parameters())?
-            .decoder()
-            .video()?;
+        let mut dec_ctx = codec::context::Context::from_parameters(stream.parameters())?;
+        #[cfg(target_os = "macos")]
+        let hw_attached = try_attach_videotoolbox(&mut dec_ctx);
+        #[cfg(not(target_os = "macos"))]
+        let hw_attached = false;
+
+        if hw_attached {
+            metadata.decoder_name = format!("{} (VideoToolbox)", metadata.decoder_name);
+        } else {
+            dec_ctx.set_threading(ffmpeg_next::threading::Config {
+                kind: ffmpeg_next::threading::Type::Frame,
+                count: 0,
+            });
+        }
+        let decoder = dec_ctx.decoder().video()?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -140,8 +182,10 @@ impl PreviewSession {
             first_pts_us,
             decoder_eof_sent: false,
             decoded_frame: frame::Video::empty(),
+            sw_frame: frame::Video::empty(),
+            target_preview_size: (1280, 720),
             to_rgba_scaler: None,
-            to_rgba_src: None,
+            to_rgba_key: None,
             src_rgba_frame: None,
             cached_frame: None,
             stabilizer: None,
@@ -177,9 +221,6 @@ impl PreviewSession {
 
         loop {
             if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
-                let src_fmt = self.decoded_frame.format();
-                let src_w = self.decoded_frame.width();
-                let src_h = self.decoded_frame.height();
                 let src_ts = self.decoded_frame.timestamp().ok_or_else(|| {
                     ReefShaderError::Message(format!(
                         "Decoded preview frame in {} has no timestamp",
@@ -187,36 +228,65 @@ impl PreviewSession {
                     ))
                 })?;
 
-                if self.to_rgba_src != Some((src_fmt, src_w, src_h)) {
+                let frame_to_scale: &frame::Video =
+                    if self.decoded_frame.format() == ffmpeg_next::format::Pixel::VIDEOTOOLBOX {
+                        unsafe {
+                            ffmpeg_next::ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
+                            let ret = ffmpeg_next::ffi::av_hwframe_transfer_data(
+                                self.sw_frame.as_mut_ptr(),
+                                self.decoded_frame.as_ptr(),
+                                0,
+                            );
+                            if ret < 0 {
+                                return Err(ReefShaderError::Ffmpeg(ffmpeg_next::Error::from(ret)));
+                            }
+                        }
+                        &self.sw_frame
+                    } else {
+                        &self.decoded_frame
+                    };
+
+                let src_fmt = frame_to_scale.format();
+                let src_w = frame_to_scale.width();
+                let src_h = frame_to_scale.height();
+
+                let (dst_w, dst_h) = compute_preview_dimensions(
+                    src_w,
+                    src_h,
+                    self.target_preview_size.0,
+                    self.target_preview_size.1,
+                );
+                let key = (src_fmt, src_w, src_h, dst_w, dst_h);
+                if self.to_rgba_key != Some(key) {
                     self.to_rgba_scaler = Some(scaling::Context::get(
                         src_fmt,
                         src_w,
                         src_h,
                         ffmpeg_next::format::Pixel::RGBA64LE,
-                        src_w,
-                        src_h,
-                        scaling::Flags::BILINEAR,
+                        dst_w,
+                        dst_h,
+                        scaling::Flags::FAST_BILINEAR,
                     )?);
                     self.src_rgba_frame = Some(frame::Video::new(
                         ffmpeg_next::format::Pixel::RGBA64LE,
-                        src_w,
-                        src_h,
+                        dst_w,
+                        dst_h,
                     ));
-                    self.to_rgba_src = Some((src_fmt, src_w, src_h));
+                    self.to_rgba_key = Some(key);
                 }
 
                 let rgba_frame = self.src_rgba_frame.as_mut().unwrap();
                 self.to_rgba_scaler
                     .as_mut()
                     .unwrap()
-                    .run(&self.decoded_frame, rgba_frame)?;
+                    .run(frame_to_scale, rgba_frame)?;
 
                 let mut rgba16 = self
                     .cached_frame
                     .take()
                     .map(|c| c.rgba16)
                     .unwrap_or_default();
-                crate::video::copy_frame_to_rgba16_buf(rgba_frame, src_w, src_h, &mut rgba16);
+                crate::video::copy_frame_to_rgba16_buf(rgba_frame, dst_w, dst_h, &mut rgba16);
 
                 let us = src_ts.rescale(self.video_time_base, Rational(1, 1_000_000));
                 let rel_us = (us - self.first_pts_us).max(0);
@@ -225,8 +295,8 @@ impl PreviewSession {
 
                 self.cached_frame = Some(CachedRawFrame {
                     rgba16,
-                    width: src_w,
-                    height: src_h,
+                    width: dst_w,
+                    height: dst_h,
                     timestamp_us: rel_us,
                     frame_index,
                 });
@@ -289,6 +359,7 @@ impl PreviewSession {
         max_preview_size: (u32, u32),
         streaming: bool,
     ) -> Result<PreviewFrame> {
+        self.target_preview_size = max_preview_size;
         if self.cached_frame.is_none() && !self.decode_next_frame()? {
             return Err(ReefShaderError::Message(format!(
                 "No video frames could be decoded from {}",
@@ -314,7 +385,7 @@ impl PreviewSession {
 
         let lens_profile_name = if config.gyroflow.enabled {
             let needs_rebuild = match &self.stabilizer {
-                Some(cached) => cached.force_cpu != config.force_cpu,
+                Some(cached) => cached.force_cpu != config.force_cpu || cached.src_size != (src_w, src_h),
                 None => true,
             };
 
@@ -332,6 +403,7 @@ impl PreviewSession {
                 self.stabilizer = Some(CachedStabilizer {
                     stabilizer: stab,
                     config: config.gyroflow.clone(),
+                    src_size: (src_w, src_h),
                     out_size: (out_w, out_h),
                     force_cpu: config.force_cpu,
                 });
@@ -404,8 +476,247 @@ impl PreviewSession {
             frame_index,
             process_ms: start.elapsed().as_secs_f64() * 1000.0,
             lens_profile_name,
+            colour_gains: pipeline.last_gains(),
+            colour_mins: pipeline.last_mins(),
+            colour_maxs: pipeline.last_maxs(),
         })
     }
+
+    /// Runs automatic colour normalisation analysis on the currently cached frame and returns
+    /// the resulting per-channel black/white bounds (`mins` and `maxs`).
+    pub fn analyze_current_frame(
+        &mut self,
+        config: &ProcessingConfig,
+        pipeline: &mut ColourPipeline,
+        max_preview_size: (u32, u32),
+    ) -> Result<FixedColourNorm> {
+        let mut auto_cfg = config.clone();
+        auto_cfg.colour_norm.enabled = true;
+        auto_cfg.colour_norm.fixed = None;
+        let frame = self.render_current_frame(&auto_cfg, pipeline, max_preview_size, false)?;
+        Ok(FixedColourNorm {
+            mins: frame.colour_mins,
+            maxs: frame.colour_maxs,
+        })
+    }
+}
+
+/// Decodes the frame at `target_time_secs` from `input` at full output resolution (applying
+/// Gyroflow stabilization, colour correction, gamma, and optional side-by-side layout according
+/// to `config`) and writes it as a PNG file to `output_path`.
+#[cfg(feature = "ffmpeg")]
+pub fn export_snapshot_png(
+    input: &Path,
+    target_time_secs: f64,
+    output_path: &Path,
+    config: &ProcessingConfig,
+    pipeline: &mut ColourPipeline,
+) -> Result<(u32, u32)> {
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    use ffmpeg_next::{Packet, Rational, Rescale, codec, format, frame, media, software::scaling};
+
+    let meta = probe_video(input)?;
+    let (out_w, out_h) = compute_output_dimensions(meta.width, meta.height, config)?;
+
+    let mut ictx = format::input(input)?;
+    let stream = ictx.streams().best(media::Type::Video).ok_or_else(|| {
+        ReefShaderError::Message(format!("No video stream found in {}", input.display()))
+    })?;
+    let video_stream_index = stream.index();
+    let video_time_base = stream.time_base();
+    let start_time = stream.start_time();
+    let first_pts_us = if start_time != ffmpeg_next::ffi::AV_NOPTS_VALUE {
+        start_time.rescale(video_time_base, Rational(1, 1_000_000))
+    } else {
+        0
+    };
+
+    let mut dec_ctx = codec::context::Context::from_parameters(stream.parameters())?;
+    dec_ctx.set_threading(ffmpeg_next::threading::Config {
+        kind: ffmpeg_next::threading::Type::Frame,
+        count: 0,
+    });
+    let mut decoder = dec_ctx.decoder().video()?;
+
+    let duration_secs = (meta.duration_ms / 1000.0).max(0.0);
+    let clamped = target_time_secs.clamp(0.0, duration_secs);
+    let seek_ts = (clamped * f64::from(ffmpeg_next::ffi::AV_TIME_BASE)) as i64;
+    ictx.seek(seek_ts, ..seek_ts)?;
+    decoder.flush();
+
+    let target_us = (clamped * 1_000_000.0) as i64;
+    let half_frame_us = (500_000.0 / meta.fps.max(1.0)) as i64;
+
+    let mut decoded = frame::Video::empty();
+    let mut found_frame = false;
+    let mut frame_ts_us = 0i64;
+    let mut eof_sent = false;
+
+    loop {
+        if decoder.receive_frame(&mut decoded).is_ok() {
+            let src_ts = decoded.timestamp().ok_or_else(|| {
+                ReefShaderError::Message(format!(
+                    "Decoded snapshot frame in {} has no timestamp",
+                    input.display()
+                ))
+            })?;
+            let us = src_ts.rescale(video_time_base, Rational(1, 1_000_000));
+            frame_ts_us = (us - first_pts_us).max(0);
+            found_frame = true;
+            if frame_ts_us + half_frame_us >= target_us {
+                break;
+            }
+            continue;
+        }
+        if eof_sent {
+            break;
+        }
+        let mut packet = Packet::empty();
+        let mut sent = false;
+        while packet.read(&mut ictx).is_ok() {
+            if packet.stream() == video_stream_index {
+                decoder.send_packet(&packet)?;
+                sent = true;
+                break;
+            }
+        }
+        if !sent {
+            decoder.send_eof()?;
+            eof_sent = true;
+        }
+    }
+
+    if !found_frame {
+        return Err(ReefShaderError::Message(format!(
+            "Failed to decode snapshot frame at {:.3}s from {}",
+            target_time_secs,
+            input.display()
+        )));
+    }
+
+    let src_fmt = decoded.format();
+    let src_w = decoded.width();
+    let src_h = decoded.height();
+    let frame_index = ((frame_ts_us as f64 / 1_000_000.0) * meta.fps).round() as usize;
+
+    let mut out_rgba_buf = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
+    pipeline.reset_temporal_state();
+
+    if config.gyroflow.enabled {
+        let mut to_src_rgba = scaling::Context::get(
+            src_fmt,
+            src_w,
+            src_h,
+            ffmpeg_next::format::Pixel::RGBA64LE,
+            src_w,
+            src_h,
+            scaling::Flags::BILINEAR,
+        )?;
+        let mut src_rgba_frame =
+            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h);
+        to_src_rgba.run(&decoded, &mut src_rgba_frame)?;
+        let mut src_rgba_buf = Vec::new();
+        crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
+
+        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
+        stab.prepare(
+            input,
+            meta.duration_ms,
+            meta.fps,
+            meta.frame_count,
+            (src_w as usize, src_h as usize),
+            (out_w as usize, out_h as usize),
+            &config.gyroflow,
+        )?;
+
+        stab.stabilize_rgba16(
+            frame_ts_us,
+            frame_index,
+            &mut src_rgba_buf,
+            (src_w, src_h),
+            &mut out_rgba_buf,
+            (out_w, out_h),
+        )?;
+
+        let mut colour_cfg = config.clone();
+        if config.output.side_by_side {
+            colour_cfg.output.side_by_side = false;
+        }
+        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_cfg)?;
+
+        if config.output.side_by_side {
+            if src_w == out_w && src_h == out_h {
+                crate::video::overlay_left_half_rgba16(
+                    &src_rgba_buf,
+                    &mut out_rgba_buf,
+                    out_w,
+                    out_h,
+                );
+            } else {
+                let mut raw_sbs_scaler = scaling::Context::get(
+                    src_fmt,
+                    src_w,
+                    src_h,
+                    ffmpeg_next::format::Pixel::RGBA64LE,
+                    out_w,
+                    out_h,
+                    scaling::Flags::BILINEAR,
+                )?;
+                let mut raw_sbs_frame =
+                    frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
+                raw_sbs_scaler.run(&decoded, &mut raw_sbs_frame)?;
+                let mut raw_sbs_buf = Vec::new();
+                crate::video::copy_frame_to_rgba16_buf(
+                    &raw_sbs_frame,
+                    out_w,
+                    out_h,
+                    &mut raw_sbs_buf,
+                );
+                crate::video::overlay_left_half_rgba16(
+                    &raw_sbs_buf,
+                    &mut out_rgba_buf,
+                    out_w,
+                    out_h,
+                );
+            }
+        }
+    } else {
+        let mut to_out_rgba = scaling::Context::get(
+            src_fmt,
+            src_w,
+            src_h,
+            ffmpeg_next::format::Pixel::RGBA64LE,
+            out_w,
+            out_h,
+            scaling::Flags::BILINEAR,
+        )?;
+        let mut out_rgba_frame =
+            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
+        to_out_rgba.run(&decoded, &mut out_rgba_frame)?;
+        crate::video::copy_frame_to_rgba16_buf(&out_rgba_frame, out_w, out_h, &mut out_rgba_buf);
+        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
+    }
+
+    let rgba8 = rgba16_to_rgba8(&out_rgba_buf);
+
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::create(output_path)?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, out_w, out_h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|e| ReefShaderError::Message(format!("Failed to write PNG header: {e}")))?;
+    png_writer
+        .write_image_data(&rgba8)
+        .map_err(|e| ReefShaderError::Message(format!("Failed to write PNG image data: {e}")))?;
+
+    Ok((out_w, out_h))
 }
 
 #[cfg(all(test, feature = "ffmpeg"))]
@@ -458,5 +769,25 @@ mod tests {
             .render_current_frame(&cfg, &mut pipeline, (320, 240), false)
             .unwrap();
         assert!(frame_mid.frame_time_secs >= 1.5);
+
+        // Analyze current frame returns valid [min, max] bounds.
+        let analyzed = session
+            .analyze_current_frame(&cfg, &mut pipeline, (320, 240))
+            .unwrap();
+        for c in 0..3 {
+            assert!(analyzed.mins[c].is_finite() && analyzed.maxs[c].is_finite());
+            assert!(analyzed.maxs[c] > analyzed.mins[c]);
+        }
+
+        // Full-resolution PNG snapshot export (side-by-side).
+        let snap_path = std::env::temp_dir().join("reefshader_test_snapshot.png");
+        let _ = std::fs::remove_file(&snap_path);
+        cfg.output.side_by_side = true;
+        let (sw, sh) =
+            export_snapshot_png(&path, 1.0, &snap_path, &cfg, &mut pipeline).unwrap();
+        assert_eq!((sw, sh), (640, 480));
+        let meta = std::fs::metadata(&snap_path).unwrap();
+        assert!(meta.len() > 1024);
+        let _ = std::fs::remove_file(&snap_path);
     }
 }

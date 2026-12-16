@@ -1,6 +1,10 @@
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use reefshader_core::config::ProcessingConfig;
+use reefshader_core::config::{
+    ColourNormConfig, EncodeConfig, GammaConfig, GyroflowConfig, OutputConfig, ProcessingConfig,
+    ScalingConfig,
+};
 use serde::{Deserialize, Serialize};
 
 pub const ALLOWED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "m4v"];
@@ -36,10 +40,65 @@ pub enum FileStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipLook {
+    pub colour_norm: ColourNormConfig,
+    pub gamma: GammaConfig,
+    pub gyroflow: GyroflowConfig,
+}
+
+impl Default for ClipLook {
+    fn default() -> Self {
+        Self {
+            colour_norm: ColourNormConfig::default(),
+            gamma: GammaConfig::default(),
+            gyroflow: GyroflowConfig::default(),
+        }
+    }
+}
+
+impl ClipLook {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalExportConfig {
+    pub scaling: ScalingConfig,
+    pub output: OutputConfig,
+    pub encode: EncodeConfig,
+    pub force_cpu: bool,
+}
+
+impl Default for GlobalExportConfig {
+    fn default() -> Self {
+        Self {
+            scaling: ScalingConfig::default(),
+            output: OutputConfig::default(),
+            encode: EncodeConfig::default(),
+            force_cpu: false,
+        }
+    }
+}
+
+pub fn build_processing_config(look: &ClipLook, global: &GlobalExportConfig) -> ProcessingConfig {
+    ProcessingConfig {
+        scaling: global.scaling.clone(),
+        gamma: look.gamma.clone(),
+        colour_norm: look.colour_norm.clone(),
+        gyroflow: look.gyroflow.clone(),
+        output: global.output.clone(),
+        encode: global.encode.clone(),
+        force_cpu: global.force_cpu,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub export_enabled: bool,
+    pub look: ClipLook,
     pub status: FileStatus,
 }
 
@@ -48,6 +107,16 @@ impl FileEntry {
         Self {
             path,
             export_enabled: true,
+            look: ClipLook::default(),
+            status: FileStatus::Idle,
+        }
+    }
+
+    pub fn with_look(path: PathBuf, look: ClipLook) -> Self {
+        Self {
+            path,
+            export_enabled: true,
+            look,
             status: FileStatus::Idle,
         }
     }
@@ -57,11 +126,12 @@ impl FileEntry {
 pub struct PersistedState {
     pub opened_files: Vec<PathBuf>,
     pub output_dir: String,
-    pub config: ProcessingConfig,
+    #[serde(default)]
+    pub global_export: GlobalExportConfig,
+    #[serde(default)]
+    pub clip_looks: HashMap<PathBuf, ClipLook>,
     pub preview_mode: PreviewMode,
     pub split_position: f32,
-    #[serde(default)]
-    pub advanced_options: bool,
 }
 
 impl Default for PersistedState {
@@ -69,10 +139,10 @@ impl Default for PersistedState {
         Self {
             opened_files: Vec::new(),
             output_dir: "processed/".to_string(),
-            config: ProcessingConfig::default(),
+            global_export: GlobalExportConfig::default(),
+            clip_looks: HashMap::new(),
             preview_mode: PreviewMode::Processed,
             split_position: 0.5,
-            advanced_options: false,
         }
     }
 }

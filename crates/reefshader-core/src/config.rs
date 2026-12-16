@@ -58,6 +58,12 @@ impl Default for GammaConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FixedColourNorm {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColourNormConfig {
     pub enabled: bool,
@@ -69,6 +75,9 @@ pub struct ColourNormConfig {
     pub quantile_high: f32,
     pub blackpoint: f32,
     pub whitepoint: f32,
+    /// Optional fixed per-channel offsets and gains (bypasses automatic histogram analysis).
+    #[serde(default)]
+    pub fixed: Option<FixedColourNorm>,
 }
 
 impl Default for ColourNormConfig {
@@ -82,6 +91,7 @@ impl Default for ColourNormConfig {
             quantile_high: 0.995,
             blackpoint: 0.1,
             whitepoint: 0.9,
+            fixed: None,
         }
     }
 }
