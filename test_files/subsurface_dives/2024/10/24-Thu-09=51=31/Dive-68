@@ -1,0 +1,8 @@
+duration 31:10 min
+divesiteid 2f006065
+divemaster "Ed Scuba Murcia"
+buddy "Amelia"
+suit "5mm full + sharkskin top"
+cylinder vol=11.094l workpressure=206.843bar description="AL80" depth=66.019m
+cylinder vol=11.094l workpressure=206.843bar description="AL80" end=111.281bar depth=66.379m
+weightsystem weight=4.5kg description="weight"

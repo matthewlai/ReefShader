@@ -1,0 +1,9 @@
+duration 33:40 min
+divesiteid dec3047b
+divemaster ""
+buddy ""
+suit "Dry + FE Arctic"
+notes ""
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" depth=66.0m
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" use="not used" depth=66.0m
+weightsystem weight=7.5kg description="weight"

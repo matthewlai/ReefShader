@@ -1,0 +1,7 @@
+duration 68:40 min
+divesiteid 4f15979e
+buddy "Mauriusz"
+suit "Dry + FE Arctic"
+cylinder vol=11.094l workpressure=206.843bar description="AL80" o2=32.0% end=75.842bar depth=39.845m
+cylinder vol=11.094l workpressure=206.843bar description="AL80" end=100.663bar depth=66.379m
+weightsystem weight=8.0kg description="weight"

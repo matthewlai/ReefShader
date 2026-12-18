@@ -1,0 +1,9 @@
+duration 58:50 min
+divesiteid d05cf35b
+divemaster ""
+buddy "Dan Clidive"
+suit ""
+notes ""
+cylinder vol=11.094l workpressure=206.843bar description="AL80" depth=66.019m
+cylinder vol=11.094l workpressure=206.843bar description="AL80" end=50.608bar depth=66.379m
+weightsystem weight=2.5kg description=""

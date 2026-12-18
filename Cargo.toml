@@ -4,6 +4,7 @@ members = [
     "crates/reefshader-core",
     "crates/reefshader-cli",
     "crates/reefshader-gui",
+    "crates/reefshader-dive",
 ]
 
 [workspace.package]

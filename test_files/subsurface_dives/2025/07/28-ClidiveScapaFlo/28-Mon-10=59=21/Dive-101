@@ -1,0 +1,3 @@
+duration 42:30 min
+cylinder vol=24.0l workpressure=232.0bar description="D12 232 bar" depth=66.019m
+cylinder vol=24.0l workpressure=232.0bar description="D12 232 bar" o2=54.0% depth=19.478m

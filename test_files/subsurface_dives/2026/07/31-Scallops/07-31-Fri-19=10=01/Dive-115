@@ -1,0 +1,9 @@
+duration 30:00 min
+divesiteid 4e8a4720
+divemaster ""
+buddy ""
+suit "Dry + Xeroyherm"
+notes ""
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar"
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" use="not used"
+weightsystem weight=7.5kg description="weight"

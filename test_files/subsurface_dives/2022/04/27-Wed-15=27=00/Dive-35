@@ -1,0 +1,10 @@
+duration 60:50 min
+divesiteid 7697901d
+divemaster "Stef Jungle Divers"
+buddy "Amelia"
+suit "Skin"
+cylinder vol=12.607l workpressure=227.527bar description="AL100" o2=32.0%
+cylinder description="unknown"
+cylinder description="unknown"
+cylinder description="unknown"
+weightsystem weight=14.0kg description="weight"

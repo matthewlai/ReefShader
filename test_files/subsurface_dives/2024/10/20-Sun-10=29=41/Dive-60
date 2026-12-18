@@ -1,0 +1,7 @@
+duration 42:20 min
+divesiteid 4a46de69
+divemaster "Ed Scuba Murcia"
+buddy "Amelia"
+suit "Sharkskin"
+cylinder vol=12.0l workpressure=232.0bar description="12ℓ 232 bar" end=117.073bar depth=66.019m
+weightsystem weight=4.0kg description="weight"

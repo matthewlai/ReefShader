@@ -1,0 +1,10 @@
+duration 53:30 min
+divesiteid 48bba27b
+divemaster ""
+buddy "Dan Clidive"
+suit "Sharkskin"
+notes ""
+cylinder vol=11.094l workpressure=206.843bar description="AL80" o2=26.0% start=198.017bar end=93.217bar depth=51.368m
+cylinder vol=11.094l workpressure=206.843bar description="AL80" depth=66.379m
+weightsystem weight=2.5kg description="weight"
+weightsystem weight=2.5kg description=""

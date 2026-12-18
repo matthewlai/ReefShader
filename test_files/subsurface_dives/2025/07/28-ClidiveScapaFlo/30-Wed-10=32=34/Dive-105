@@ -1,0 +1,7 @@
+duration 73:40 min
+divesiteid eb372efa
+buddy "Soni Clidive"
+suit "Dry + FE Arctic"
+cylinder vol=12.0l workpressure=232.0bar description="12ℓ 232 bar" o2=26.0% end=43.575bar depth=51.368m
+cylinder vol=12.0l workpressure=232.0bar description="12ℓ 232 bar" end=39.162bar depth=66.379m
+weightsystem weight=8.0kg description="weight"

@@ -1,0 +1,6 @@
+duration 50:40 min
+divesiteid 0625c9d9
+buddy "Amelia"
+suit "Skin"
+cylinder vol=11.094l workpressure=206.843bar description="AL80" o2=30.0% start=207.256bar end=38.886bar
+weightsystem weight=6.0kg description="weight"

@@ -1,0 +1,9 @@
+duration 43:00 min
+divesiteid dec3047b
+divemaster ""
+buddy ""
+suit "Dry + FE Arctic"
+notes "7.5kg = hard to hold stop with empty tanks. 9kg good. Maybe 8.5 is fine."
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" depth=66.0m
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" depth=66.0m
+weightsystem weight=9.0kg description="weight"

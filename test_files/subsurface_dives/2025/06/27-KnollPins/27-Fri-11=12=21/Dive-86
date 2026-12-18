@@ -1,0 +1,6 @@
+duration 26:50 min
+divesiteid a3d55b05
+buddy "Jeremie Clidive"
+suit "Dry + 150mm thinsulate"
+cylinder vol=24.0l workpressure=232.0bar description="D12 232 bar" depth=66.019m
+weightsystem weight=12.0kg description="weight"

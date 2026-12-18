@@ -1,0 +1,9 @@
+duration 53:40 min
+divesiteid f0053e39
+divemaster ""
+buddy ""
+suit "Dry + FE Arctic"
+notes ""
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" o2=80.0%
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar"
+weightsystem weight=7.0kg description="weight"

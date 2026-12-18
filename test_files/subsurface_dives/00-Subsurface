@@ -1,0 +1,6 @@
+version 3
+fingerprint model=41ef6c17 serial=569f27bb deviceid=57a14342 diveid=3656f896 data="6b2472e0"
+fingerprint model=4b35c170 serial=000026c4 deviceid=9c4fa74d diveid=32b822c2 data="48920100c8035904041d16101f190000"
+fingerprint model=bfc400f3 serial=017bf692 deviceid=9f5159e1 diveid=f4da4488 data="16041e1003"
+units METRIC
+prefs DCCEILING

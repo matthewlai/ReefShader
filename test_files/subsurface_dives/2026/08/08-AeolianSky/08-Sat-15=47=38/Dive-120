@@ -1,0 +1,9 @@
+duration 28:10 min
+divesiteid e81b94d2
+divemaster ""
+buddy ""
+suit "Dry + Xerotherm"
+notes ""
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" o2=36.0%
+cylinder vol=12.0l workpressure=232.0bar description="12L 232 bar" o2=36.0% use="not used"
+weightsystem weight=7.5kg description="weight"
