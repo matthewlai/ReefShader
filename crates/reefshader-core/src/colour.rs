@@ -783,6 +783,7 @@ mod tests {
         cfg.gamma.enabled = false;
         cfg.output.side_by_side = true;
         cfg.colour_norm.downsample_win = 1;
+        cfg.colour_norm.max_gain = 10.0;
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();

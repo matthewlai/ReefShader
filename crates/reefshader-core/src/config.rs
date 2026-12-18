@@ -53,7 +53,7 @@ impl Default for GammaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            gamma: 1.1,
+            gamma: 1.25,
         }
     }
 }
@@ -84,7 +84,7 @@ impl Default for ColourNormConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_gain: 10.0,
+            max_gain: 3.0,
             temporal_smoothing: 0.95,
             downsample_win: 4,
             quantile_low: 0.0005,
@@ -102,7 +102,7 @@ pub struct GyroflowConfig {
     pub underwater: bool,
     /// Index of refraction relative to air (1.33 for water, 1.0 for air).
     pub light_refraction_coefficient: f64,
-    /// Smoothing strength (0.0 = minimal, 1.0 = maximum; default 0.5).
+    /// Smoothing strength (0.0 = minimal, 1.0 = maximum; default 0.7).
     pub smoothness: f64,
     /// Dynamic zoom window in seconds (0.0 = static zoom, < 0.0 = disabled; default 4.0).
     pub adaptive_zoom: f64,
@@ -118,7 +118,7 @@ impl Default for GyroflowConfig {
             enabled: true,
             underwater: true,
             light_refraction_coefficient: 1.33,
-            smoothness: 0.5,
+            smoothness: 0.7,
             adaptive_zoom: 4.0,
             horizon_lock: None,
             lens_profile: None,
@@ -160,6 +160,9 @@ mod tests {
         assert!(cfg.gyroflow.enabled);
         assert!(cfg.gyroflow.underwater);
         assert!((cfg.gyroflow.light_refraction_coefficient - 1.33).abs() < 1e-6);
+        assert!((cfg.colour_norm.max_gain - 3.0).abs() < 1e-6);
+        assert!((cfg.gamma.gamma - 1.25).abs() < 1e-6);
+        assert!((cfg.gyroflow.smoothness - 0.7).abs() < 1e-6);
         assert_eq!(cfg.encode.bitrate_mbps, 20);
         assert!(cfg.encode.codec.is_none());
     }

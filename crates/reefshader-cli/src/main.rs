@@ -28,7 +28,7 @@ struct Cli {
     colour_norm: bool,
 
     /// Maximum per-channel normalisation gain
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = 3.0)]
     max_gain: f32,
 
     /// Temporal smoothing factor in [0.0, 1.0)
@@ -40,7 +40,7 @@ struct Cli {
     enable_gamma: bool,
 
     /// Gamma exponent
-    #[arg(long, default_value_t = 1.1)]
+    #[arg(long, default_value_t = 1.25)]
     gamma: f32,
 
     /// Enable Gyroflow stabilisation
@@ -56,7 +56,7 @@ struct Cli {
     refraction: f64,
 
     /// Gyroflow smoothing strength (0.0 = minimal, 1.0 = maximum)
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 0.7)]
     smoothness: f64,
 
     /// Dynamic zoom window in seconds (0.0 = static zoom, < 0.0 = disabled)
@@ -142,7 +142,9 @@ mod tests {
         assert!(cli.enable_gamma);
         assert!(cli.gyroflow);
         assert!(cli.underwater);
-        assert!((cli.smoothness - 0.5).abs() < 1e-6);
+        assert!((cli.max_gain - 3.0).abs() < 1e-6);
+        assert!((cli.gamma - 1.25).abs() < 1e-6);
+        assert!((cli.smoothness - 0.7).abs() < 1e-6);
         assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);
         assert!(cli.horizon_lock.is_none());
         assert!(cli.lens_profile.is_none());
