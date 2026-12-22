@@ -5,8 +5,8 @@ use reefshader_core::colour::ColourBackend;
 use reefshader_core::video::VideoMetadata;
 
 use crate::state::{
-    ALLOWED_VIDEO_EXTENSIONS, FileEntry, FileStatus, collect_videos_in_dir, common_path_prefix,
-    display_relative_name, format_duration,
+    ALLOWED_VIDEO_EXTENSIONS, DiveMatchStatus, FileEntry, FileStatus, collect_videos_in_dir,
+    common_path_prefix, display_relative_name, format_duration,
 };
 
 pub struct FilePanelActions {
@@ -160,6 +160,20 @@ pub fn show_file_panel(
         });
     }
 
+    if !files.is_empty() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new("Clip").small().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    egui::Vec2::new(34.0, 14.0),
+                    egui::Label::new(RichText::new("Dive").small().weak()),
+                );
+            });
+        });
+    }
+
     ui.separator();
 
     egui::ScrollArea::vertical()
@@ -190,6 +204,52 @@ pub fn show_file_panel(
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Dedicated Dive match column (rightmost, fixed width for alignment)
+                            ui.allocate_ui_with_layout(
+                                egui::Vec2::new(34.0, 18.0),
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| match &entry.dive_match {
+                                    DiveMatchStatus::NotConfigured => {
+                                        ui.label(RichText::new("—").small().weak()).on_hover_text(
+                                            "Select a Subsurface dive log folder in Export Settings to match dives",
+                                        );
+                                    }
+                                    DiveMatchStatus::Checking => {
+                                        ui.label(RichText::new("…").small().weak())
+                                            .on_hover_text("Checking Subsurface dive log…");
+                                    }
+                                    DiveMatchStatus::Found {
+                                        dive_number,
+                                        site_name,
+                                        start_time,
+                                    } => {
+                                        let num = dive_number
+                                            .map(|n| format!("#{n}"))
+                                            .unwrap_or_else(|| "Dive".to_string());
+                                        let tooltip = match site_name {
+                                            Some(site) => {
+                                                format!("{num} — {site}\nStart: {start_time}")
+                                            }
+                                            None => format!("{num}\nStart: {start_time}"),
+                                        };
+                                        ui.label(
+                                            RichText::new("✓")
+                                                .strong()
+                                                .color(Color32::from_rgb(80, 210, 120)),
+                                        )
+                                        .on_hover_text(tooltip);
+                                    }
+                                    DiveMatchStatus::NotFound(reason) => {
+                                        ui.label(
+                                            RichText::new("✗")
+                                                .strong()
+                                                .color(Color32::from_rgb(240, 110, 100)),
+                                        )
+                                        .on_hover_text(format!("No matching dive:\n{reason}"));
+                                    }
+                                },
+                            );
+
                             match &entry.status {
                                 FileStatus::Idle => {}
                                 FileStatus::Queued => {

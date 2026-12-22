@@ -4319,15 +4319,19 @@ dependencies = [
 name = "reefshader-core"
 version = "0.2.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
+ "epaint_default_fonts",
  "ffmpeg-next",
  "gyroflow-core",
  "log",
  "png",
  "pollster",
+ "reefshader-dive",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "ttf-parser",
  "wgpu",
 ]
 

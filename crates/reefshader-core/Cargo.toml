@@ -11,13 +11,17 @@ ffmpeg = ["dep:ffmpeg-next"]
 bundle-lens-profiles = ["gyroflow-core/bundle-lens-profiles"]
 
 [dependencies]
+ab_glyph.workspace = true
 bytemuck.workspace = true
+epaint_default_fonts.workspace = true
 ffmpeg-next = { workspace = true, optional = true }
 gyroflow-core.workspace = true
 log.workspace = true
 png.workspace = true
 pollster.workspace = true
+reefshader-dive = { path = "../reefshader-dive" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ttf-parser.workspace = true
 wgpu.workspace = true

@@ -1,5 +1,5 @@
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use reefshader_core::config::FixedColourNorm;
+use reefshader_core::config::{FixedColourNorm, OverlayFontWeight};
 use reefshader_core::video::EncoderInfo;
 
 use crate::state::{ClipLook, GlobalExportConfig};
@@ -36,6 +36,7 @@ pub fn show_config_panel(
     mut clip_look: Option<&mut ClipLook>,
     global_export: &mut GlobalExportConfig,
     available_encoders: &[EncoderInfo],
+    available_fonts: &[String],
     last_colour_gains: Option<[f32; 3]>,
     last_colour_mins: Option<[f32; 3]>,
     last_colour_maxs: Option<[f32; 3]>,
@@ -603,6 +604,203 @@ pub fn show_config_panel(
 
                 ui.add_space(6.0);
 
+                // 4b. Dive Telemetry Overlay
+                section_frame(ui, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut global_export.dive_overlay.enabled,
+                            RichText::new("Dive Telemetry Overlay").strong(),
+                        )
+                        .changed()
+                    {
+                        preview_changed = true;
+                    }
+
+                    ui.add_enabled_ui(global_export.dive_overlay.enabled, |ui| {
+                        ui.add_space(4.0);
+
+                        // Subsurface log directory
+                        ui.horizontal(|ui| {
+                            ui.label("Subsurface Log:");
+                            let label = global_export
+                                .dive_overlay
+                                .dive_log_dir
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Not selected".to_string());
+                            ui.label(RichText::new(label).small().weak());
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Browse Folder…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Select Subsurface Dive Log Directory")
+                                    .pick_folder()
+                                {
+                                    global_export.dive_overlay.dive_log_dir = Some(path);
+                                    preview_changed = true;
+                                }
+                            }
+                            if global_export.dive_overlay.dive_log_dir.is_some()
+                                && ui.small_button("Clear").clicked()
+                            {
+                                global_export.dive_overlay.dive_log_dir = None;
+                                preview_changed = true;
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Format string
+                        ui.label("Format:");
+                        let fmt_resp = ui.add(
+                            egui::TextEdit::singleline(&mut global_export.dive_overlay.format)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if fmt_resp.changed() {
+                            preview_changed = true;
+                        }
+                        if let Err(err) = reefshader_core::overlay::OverlayTemplate::parse(
+                            &global_export.dive_overlay.format,
+                        ) {
+                            ui.label(
+                                RichText::new(err.to_string())
+                                    .small()
+                                    .color(Color32::from_rgb(230, 120, 100)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Fields: dive_site_name, depth, local_date, local_time (comma = same line, | = new line)",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Typography: Font, Weight, Size
+                        ui.horizontal(|ui| {
+                            ui.label("Font");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("dive_overlay_font_combo")
+                                        .selected_text(&global_export.dive_overlay.font_family)
+                                        .width(170.0)
+                                        .show_ui(ui, |ui| {
+                                            for family in available_fonts {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut global_export.dive_overlay.font_family,
+                                                        family.clone(),
+                                                        family,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    preview_changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label("Weight");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("dive_overlay_weight_combo")
+                                        .selected_text(
+                                            global_export.dive_overlay.font_weight.label(),
+                                        )
+                                        .width(110.0)
+                                        .show_ui(ui, |ui| {
+                                            for &weight in OverlayFontWeight::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut global_export.dive_overlay.font_weight,
+                                                        weight,
+                                                        weight.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    preview_changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+
+                        if labeled_slider(
+                            ui,
+                            "Font Size",
+                            &mut global_export.dive_overlay.font_scale,
+                            0.5..=2.5,
+                            0.05,
+                        ) {
+                            preview_changed = true;
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Three independent timezone selectors
+                        if tz_offset_combo(
+                            ui,
+                            "Computer TZ",
+                            "dive_computer_tz_combo",
+                            &mut global_export.dive_overlay.computer_tz_offset_mins,
+                        ) {
+                            preview_changed = true;
+                        }
+                        if tz_offset_combo(
+                            ui,
+                            "Camera TZ",
+                            "dive_camera_tz_combo",
+                            &mut global_export.dive_overlay.camera_tz_offset_mins,
+                        ) {
+                            preview_changed = true;
+                        }
+                        if tz_offset_combo(
+                            ui,
+                            "Display TZ",
+                            "dive_display_tz_combo",
+                            &mut global_export.dive_overlay.display_tz_offset_mins,
+                        ) {
+                            preview_changed = true;
+                        }
+
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Clock Offset (s)");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut global_export.dive_overlay.clock_offset_secs,
+                                            )
+                                            .range(-3600.0..=3600.0)
+                                            .speed(0.5)
+                                            .suffix(" s"),
+                                        )
+                                        .changed()
+                                    {
+                                        preview_changed = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                });
+
+                ui.add_space(6.0);
+
                 // 5. Output & Encoding
                 section_frame(ui, |ui| {
                     ui.label(RichText::new("Output & Encoding").strong());
@@ -881,6 +1079,28 @@ fn rgb_levels_bar(
         );
     });
 
+    changed
+}
+
+fn tz_offset_combo(ui: &mut Ui, label: &str, id_salt: &str, offset_mins: &mut i32) -> bool {
+    let mut changed = false;
+    let selected = reefshader_core::overlay::format_tz_offset_mins(*offset_mins);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected)
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    for &mins in reefshader_core::overlay::STANDARD_TZ_OFFSETS_MINS {
+                        let text = reefshader_core::overlay::format_tz_offset_mins(mins);
+                        if ui.selectable_value(offset_mins, mins, text).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    });
     changed
 }
 

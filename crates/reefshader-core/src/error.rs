@@ -11,6 +11,9 @@ pub enum ReefShaderError {
     #[error("Gyroflow error: {0}")]
     Gyroflow(#[from] gyroflow_core::GyroflowCoreError),
 
+    #[error("Dive log error: {0}")]
+    Dive(#[from] reefshader_dive::DiveError),
+
     #[cfg(feature = "ffmpeg")]
     #[error("FFmpeg error: {0}")]
     Ffmpeg(#[from] ffmpeg_next::Error),

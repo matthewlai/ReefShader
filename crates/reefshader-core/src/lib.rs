@@ -2,6 +2,7 @@ pub mod colour;
 pub mod config;
 pub mod error;
 pub mod gpu;
+pub mod overlay;
 pub mod preview;
 pub mod stabilize;
 pub mod video;
@@ -12,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use colour::ColourPipeline;
 use config::ProcessingConfig;
 use error::Result;
+use overlay::DiveOverlayRenderer;
 use stabilize::Stabilizer;
 use video::{ProcessSummary, TranscodeProgress};
 
@@ -77,6 +79,21 @@ pub fn process_video_with_progress(
         None
     };
 
+    let mut overlay = if config.dive_overlay.enabled {
+        let renderer = DiveOverlayRenderer::prepare(
+            input,
+            meta.creation_time.as_deref(),
+            &config.dive_overlay,
+        )?;
+        log::info!(
+            "Dive telemetry overlay ready (format='{}')",
+            config.dive_overlay.format
+        );
+        Some(renderer)
+    } else {
+        None
+    };
+
     let mut pipeline = ColourPipeline::new(config.force_cpu)?;
     let summary = video::transcode_video_with_progress(
         input,
@@ -84,6 +101,7 @@ pub fn process_video_with_progress(
         config,
         &mut pipeline,
         stabilizer.as_ref(),
+        overlay.as_mut(),
         cancel,
         on_progress,
     )?;

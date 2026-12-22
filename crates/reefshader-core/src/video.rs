@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::colour::{ColourBackend, ColourPipeline};
 use crate::config::ProcessingConfig;
 use crate::error::{ReefShaderError, Result};
+use crate::overlay::DiveOverlayRenderer;
 use crate::stabilize::Stabilizer;
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,7 @@ pub struct VideoMetadata {
     pub duration_ms: f64,
     pub frame_count: usize,
     pub decoder_name: String,
+    pub creation_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +129,12 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| video.id().name().to_string());
 
+    let creation_time = ictx
+        .metadata()
+        .get("creation_time")
+        .map(|s| s.to_string())
+        .or_else(|| stream.metadata().get("creation_time").map(|s| s.to_string()));
+
     Ok(VideoMetadata {
         width: video.width(),
         height: video.height(),
@@ -134,7 +142,30 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         duration_ms: duration_secs * 1000.0,
         frame_count,
         decoder_name,
+        creation_time,
     })
+}
+
+/// Fast metadata-only probe that extracts `creation_time` without initializing a video decoder.
+#[cfg(feature = "ffmpeg")]
+pub fn probe_creation_time(path: &Path) -> Result<Option<String>> {
+    let ictx = ffmpeg_next::format::input(path)?;
+    if let Some(ct) = ictx.metadata().get("creation_time") {
+        return Ok(Some(ct.to_string()));
+    }
+    if let Some(stream) = ictx.streams().best(ffmpeg_next::media::Type::Video) {
+        if let Some(ct) = stream.metadata().get("creation_time") {
+            return Ok(Some(ct.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+pub fn probe_creation_time(_path: &Path) -> Result<Option<String>> {
+    Err(ReefShaderError::Message(
+        "Built without ffmpeg feature".to_string(),
+    ))
 }
 
 pub fn compute_output_dimensions(
@@ -400,16 +431,18 @@ pub fn transcode_video(
     pipeline: &mut ColourPipeline,
     stabilizer: Option<&Stabilizer>,
 ) -> Result<ProcessSummary> {
-    transcode_video_with_progress(input, output, config, pipeline, stabilizer, None, None)
+    transcode_video_with_progress(input, output, config, pipeline, stabilizer, None, None, None)
 }
 
 #[cfg(feature = "ffmpeg")]
+#[allow(clippy::too_many_arguments)]
 pub fn transcode_video_with_progress(
     input: &Path,
     output: &Path,
     config: &ProcessingConfig,
     pipeline: &mut ColourPipeline,
     stabilizer: Option<&Stabilizer>,
+    mut overlay: Option<&mut DiveOverlayRenderer>,
     cancel: Option<&AtomicBool>,
     mut on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {
@@ -713,6 +746,13 @@ pub fn transcode_video_with_progress(
                 pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
             }
 
+            if let Some(ov) = overlay.as_deref_mut() {
+                let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                let base = *first_pts_us.get_or_insert(us);
+                let frame_time_secs = ((us - base).max(0) as f64) / 1_000_000.0;
+                ov.composite_rgba16(&mut out_rgba_buf, out_w, out_h, frame_time_secs)?;
+            }
+
             copy_rgba16_buf_to_frame(&out_rgba_buf, out_w, out_h, &mut out_rgba_frame);
 
             to_yuv_scaler.run(&out_rgba_frame, &mut yuv_frame)?;
@@ -867,12 +907,14 @@ pub fn transcode_video(
 }
 
 #[cfg(not(feature = "ffmpeg"))]
+#[allow(clippy::too_many_arguments)]
 pub fn transcode_video_with_progress(
     _input: &Path,
     _output: &Path,
     _config: &ProcessingConfig,
     _pipeline: &mut ColourPipeline,
     _stabilizer: Option<&Stabilizer>,
+    _overlay: Option<&mut DiveOverlayRenderer>,
     _cancel: Option<&AtomicBool>,
     _on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {

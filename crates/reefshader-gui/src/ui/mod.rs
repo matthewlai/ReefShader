@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use reefshader_core::colour::ColourBackend;
 use reefshader_core::config::ProcessingConfig;
+use reefshader_core::overlay::available_overlay_fonts;
 use reefshader_core::preview::PreviewFrame;
 use reefshader_core::video::{EncoderInfo, VideoMetadata, available_encoders};
 
 const PREFETCH_BUFFER_FRAMES: usize = 4;
 
 use crate::state::{
-    ClipLook, FileEntry, FileStatus, GlobalExportConfig, PersistedState, PreviewMode, STORAGE_KEY,
-    build_processing_config, collect_videos_in_dir, common_path_prefix, is_supported_video,
-    resolve_output_path,
+    ClipLook, DiveMatchStatus, FileEntry, FileStatus, GlobalExportConfig, PersistedState,
+    PreviewMode, STORAGE_KEY, build_processing_config, collect_videos_in_dir, common_path_prefix,
+    is_supported_video, resolve_output_path,
 };
 use crate::ui::preview_panel::BatchProgressView;
 use crate::worker::{WorkerCommand, WorkerEvent, WorkerHandle};
@@ -38,6 +39,7 @@ struct BatchRuntime {
 pub struct ReefShaderApp {
     worker: WorkerHandle,
     available_encoders: Vec<EncoderInfo>,
+    available_fonts: Vec<String>,
 
     files: Vec<FileEntry>,
     active_index: Option<usize>,
@@ -69,6 +71,7 @@ pub struct ReefShaderApp {
     error_message: Option<String>,
     status_message: Option<String>,
     batch: Option<BatchRuntime>,
+    last_dive_match_key: Option<(Option<PathBuf>, i32, i32, i64)>,
 }
 
 impl ReefShaderApp {
@@ -92,10 +95,12 @@ impl ReefShaderApp {
 
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
         let encoders = available_encoders();
+        let fonts = available_overlay_fonts();
 
         let mut app = Self {
             worker,
             available_encoders: encoders,
+            available_fonts: fonts,
             files,
             active_index: None,
             output_dir: persisted.output_dir,
@@ -123,17 +128,51 @@ impl ReefShaderApp {
             error_message: None,
             status_message: None,
             batch: None,
+            last_dive_match_key: None,
         };
 
         if !app.files.is_empty() {
             app.select_preview_index(0);
+            app.refresh_dive_matches();
         }
 
         app
     }
 
+    fn dive_match_key(&self) -> (Option<PathBuf>, i32, i32, i64) {
+        let d = &self.global_export.dive_overlay;
+        (
+            d.dive_log_dir.clone(),
+            d.computer_tz_offset_mins,
+            d.camera_tz_offset_mins,
+            (d.clock_offset_secs * 1000.0).round() as i64,
+        )
+    }
+
+    fn refresh_dive_matches(&mut self) {
+        self.last_dive_match_key = Some(self.dive_match_key());
+        if self.files.is_empty() {
+            return;
+        }
+        if self.global_export.dive_overlay.dive_log_dir.is_none() {
+            for entry in &mut self.files {
+                entry.dive_match = DiveMatchStatus::NotConfigured;
+            }
+            return;
+        }
+        let paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        for entry in &mut self.files {
+            entry.dive_match = DiveMatchStatus::Checking;
+        }
+        self.worker.send(WorkerCommand::CheckDiveMatches {
+            paths,
+            config: self.global_export.dive_overlay.clone(),
+        });
+    }
+
     fn add_paths(&mut self, incoming: Vec<PathBuf>) {
         let was_empty = self.files.is_empty();
+        let mut added_paths = Vec::new();
         for path in incoming {
             let expanded = if path.is_dir() {
                 collect_videos_in_dir(&path)
@@ -144,12 +183,23 @@ impl ReefShaderApp {
             };
             for video in expanded {
                 if !self.files.iter().any(|f| f.path == video) {
-                    self.files.push(FileEntry::new(video));
+                    let mut entry = FileEntry::new(video.clone());
+                    if self.global_export.dive_overlay.dive_log_dir.is_some() {
+                        entry.dive_match = DiveMatchStatus::Checking;
+                    }
+                    self.files.push(entry);
+                    added_paths.push(video);
                 }
             }
         }
         if was_empty && !self.files.is_empty() {
             self.select_preview_index(0);
+        }
+        if !added_paths.is_empty() && self.global_export.dive_overlay.dive_log_dir.is_some() {
+            self.worker.send(WorkerCommand::CheckDiveMatches {
+                paths: added_paths,
+                config: self.global_export.dive_overlay.clone(),
+            });
         }
     }
 
@@ -480,6 +530,13 @@ impl ReefShaderApp {
                         self.select_preview_index(idx);
                     }
                 }
+                WorkerEvent::DiveMatchesChecked { results } => {
+                    for (path, status) in results {
+                        if let Some(entry) = self.files.iter_mut().find(|f| f.path == path) {
+                            entry.dive_match = status;
+                        }
+                    }
+                }
             }
         }
     }
@@ -680,6 +737,7 @@ impl eframe::App for ReefShaderApp {
                     active_look,
                     &mut self.global_export,
                     &self.available_encoders,
+                    &self.available_fonts,
                     self.last_colour_gains,
                     self.last_colour_mins,
                     self.last_colour_maxs,
@@ -831,6 +889,10 @@ impl eframe::App for ReefShaderApp {
             if let Some(batch) = &self.batch {
                 batch.cancel.store(true, Ordering::Relaxed);
             }
+        }
+
+        if self.last_dive_match_key.as_ref() != Some(&self.dive_match_key()) {
+            self.refresh_dive_matches();
         }
 
         self.drive_playback(&ctx);

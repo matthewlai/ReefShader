@@ -10,6 +10,8 @@ pub struct ProcessingConfig {
     pub gyroflow: GyroflowConfig,
     pub output: OutputConfig,
     pub encode: EncodeConfig,
+    #[serde(default)]
+    pub dive_overlay: DiveOverlayConfig,
     pub force_cpu: bool,
 }
 
@@ -22,6 +24,7 @@ impl Default for ProcessingConfig {
             gyroflow: GyroflowConfig::default(),
             output: OutputConfig::default(),
             encode: EncodeConfig::default(),
+            dive_overlay: DiveOverlayConfig::default(),
             force_cpu: false,
         }
     }
@@ -144,6 +147,129 @@ impl Default for EncodeConfig {
         Self {
             codec: None,
             bitrate_mbps: 20,
+        }
+    }
+}
+
+pub const DEFAULT_DIVE_OVERLAY_FORMAT: &str = "dive_site_name,depth|local_time";
+pub const DEFAULT_DIVE_OVERLAY_FONT: &str = "Ubuntu (Bundled)";
+
+fn default_dive_overlay_font_scale() -> f32 {
+    1.0
+}
+
+fn default_dive_overlay_font_family() -> String {
+    DEFAULT_DIVE_OVERLAY_FONT.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OverlayFontWeight {
+    Thin,
+    Light,
+    Regular,
+    Medium,
+    SemiBold,
+    Bold,
+    ExtraBold,
+}
+
+impl Default for OverlayFontWeight {
+    fn default() -> Self {
+        Self::Light
+    }
+}
+
+impl OverlayFontWeight {
+    pub const ALL: &'static [Self] = &[
+        Self::Thin,
+        Self::Light,
+        Self::Regular,
+        Self::Medium,
+        Self::SemiBold,
+        Self::Bold,
+        Self::ExtraBold,
+    ];
+
+    pub fn numeric(self) -> u16 {
+        match self {
+            Self::Thin => 100,
+            Self::Light => 300,
+            Self::Regular => 400,
+            Self::Medium => 500,
+            Self::SemiBold => 600,
+            Self::Bold => 700,
+            Self::ExtraBold => 800,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Thin => "Thin",
+            Self::Light => "Light",
+            Self::Regular => "Regular",
+            Self::Medium => "Medium",
+            Self::SemiBold => "SemiBold",
+            Self::Bold => "Bold",
+            Self::ExtraBold => "ExtraBold",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "thin" | "100" => Ok(Self::Thin),
+            "light" | "300" => Ok(Self::Light),
+            "regular" | "normal" | "400" => Ok(Self::Regular),
+            "medium" | "500" => Ok(Self::Medium),
+            "semibold" | "semi-bold" | "demibold" | "600" => Ok(Self::SemiBold),
+            "bold" | "700" => Ok(Self::Bold),
+            "extrabold" | "extra-bold" | "heavy" | "800" => Ok(Self::ExtraBold),
+            other => Err(format!(
+                "Unknown font weight '{other}'. Supported: thin, light, regular, medium, semibold, bold, extrabold"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiveOverlayConfig {
+    pub enabled: bool,
+    /// Path to a checked-out Subsurface Git dive log directory.
+    pub dive_log_dir: Option<PathBuf>,
+    /// Comma-separated fields per line, lines separated by `|`.
+    /// Supported fields: `dive_site_name`, `depth`, `local_date`, `local_time`.
+    pub format: String,
+    /// Font family name (bundled or installed system font).
+    #[serde(default = "default_dive_overlay_font_family")]
+    pub font_family: String,
+    /// Relative font size multiplier (`1.0` = default, scales proportionally with frame height).
+    #[serde(default = "default_dive_overlay_font_scale")]
+    pub font_scale: f32,
+    /// Desired font weight.
+    #[serde(default)]
+    pub font_weight: OverlayFontWeight,
+    /// UTC offset in minutes of timestamps stored by the dive computer in Subsurface.
+    pub computer_tz_offset_mins: i32,
+    /// UTC offset in minutes of the video's `creation_time` clock.
+    pub camera_tz_offset_mins: i32,
+    /// UTC offset in minutes used to format `local_time` on the overlay.
+    pub display_tz_offset_mins: i32,
+    /// Fine clock-drift offset in seconds added when matching the video to a dive.
+    pub clock_offset_secs: f64,
+}
+
+impl Default for DiveOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dive_log_dir: None,
+            format: DEFAULT_DIVE_OVERLAY_FORMAT.to_string(),
+            font_family: default_dive_overlay_font_family(),
+            font_scale: default_dive_overlay_font_scale(),
+            font_weight: OverlayFontWeight::default(),
+            computer_tz_offset_mins: 0,
+            camera_tz_offset_mins: 0,
+            display_tz_offset_mins: 0,
+            clock_offset_secs: 0.0,
         }
     }
 }

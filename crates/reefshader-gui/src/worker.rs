@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,10 +6,15 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use reefshader_core::colour::{ColourBackend, ColourPipeline};
-use reefshader_core::config::{FixedColourNorm, ProcessingConfig};
+use reefshader_core::config::{DiveOverlayConfig, FixedColourNorm, ProcessingConfig};
 use reefshader_core::error::ReefShaderError;
+use reefshader_core::overlay::{DiveLog, check_dive_match_with_log};
 use reefshader_core::preview::{PreviewFrame, PreviewSession, export_snapshot_png};
-use reefshader_core::video::{ProcessSummary, TranscodeProgress, VideoMetadata};
+use reefshader_core::video::{
+    ProcessSummary, TranscodeProgress, VideoMetadata, probe_creation_time,
+};
+
+use crate::state::DiveMatchStatus;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -51,6 +57,10 @@ pub enum WorkerCommand {
         jobs: Vec<(usize, PathBuf, PathBuf, ProcessingConfig)>,
         cancel: Arc<AtomicBool>,
     },
+    CheckDiveMatches {
+        paths: Vec<PathBuf>,
+        config: DiveOverlayConfig,
+    },
     Shutdown,
 }
 
@@ -86,6 +96,9 @@ pub enum WorkerEvent {
     },
     BatchFinished {
         cancelled: bool,
+    },
+    DiveMatchesChecked {
+        results: Vec<(PathBuf, DiveMatchStatus)>,
     },
 }
 
@@ -157,6 +170,8 @@ fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, evt: WorkerEvent) {
 fn worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>, ctx: egui::Context) {
     let mut session: Option<PreviewSession> = None;
     let mut pipeline_slot: Option<(bool, ColourPipeline)> = None;
+    let mut dive_log_cache: Option<(PathBuf, DiveLog)> = None;
+    let mut creation_time_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     while let Ok(mut cmd) = cmd_rx.recv() {
         // Coalesce bursty Seek / ReprocessCurrent commands so slider drags stay fluid.
@@ -180,6 +195,8 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>, ctx
                                     cmd,
                                     &mut session,
                                     &mut pipeline_slot,
+                                    &mut dive_log_cache,
+                                    &mut creation_time_cache,
                                     &evt_tx,
                                     &ctx,
                                 );
@@ -198,7 +215,15 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>, ctx
             break;
         }
 
-        handle_command(cmd, &mut session, &mut pipeline_slot, &evt_tx, &ctx);
+        handle_command(
+            cmd,
+            &mut session,
+            &mut pipeline_slot,
+            &mut dive_log_cache,
+            &mut creation_time_cache,
+            &evt_tx,
+            &ctx,
+        );
     }
 }
 
@@ -206,6 +231,8 @@ fn handle_command(
     cmd: WorkerCommand,
     session: &mut Option<PreviewSession>,
     pipeline_slot: &mut Option<(bool, ColourPipeline)>,
+    dive_log_cache: &mut Option<(PathBuf, DiveLog)>,
+    creation_time_cache: &mut HashMap<PathBuf, Option<String>>,
     evt_tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) {
@@ -603,6 +630,66 @@ fn handle_command(
                     cancelled: batch_cancelled,
                 },
             );
+        }
+        WorkerCommand::CheckDiveMatches { paths, config } => {
+            let Some(log_dir) = config.dive_log_dir.as_deref() else {
+                let results = paths
+                    .into_iter()
+                    .map(|p| (p, DiveMatchStatus::NotConfigured))
+                    .collect();
+                send_event(evt_tx, ctx, WorkerEvent::DiveMatchesChecked { results });
+                return;
+            };
+
+            let needs_load = dive_log_cache
+                .as_ref()
+                .is_none_or(|(cached_dir, _)| cached_dir != log_dir);
+            if needs_load {
+                match DiveLog::load_dir(log_dir) {
+                    Ok(log) => {
+                        *dive_log_cache = Some((log_dir.to_path_buf(), log));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let results = paths
+                            .into_iter()
+                            .map(|p| (p, DiveMatchStatus::NotFound(msg.clone())))
+                            .collect();
+                        send_event(evt_tx, ctx, WorkerEvent::DiveMatchesChecked { results });
+                        return;
+                    }
+                }
+            }
+
+            let log = &dive_log_cache.as_ref().unwrap().1;
+            let mut results = Vec::with_capacity(paths.len());
+            for path in paths {
+                let ct_res = if let Some(cached) = creation_time_cache.get(&path) {
+                    Ok(cached.clone())
+                } else {
+                    match probe_creation_time(&path) {
+                        Ok(ct) => {
+                            creation_time_cache.insert(path.clone(), ct.clone());
+                            Ok(ct)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+
+                let status = match ct_res {
+                    Ok(ct) => match check_dive_match_with_log(&path, ct.as_deref(), &config, log) {
+                        Ok(summary) => DiveMatchStatus::Found {
+                            dive_number: summary.dive_number,
+                            site_name: summary.site_name,
+                            start_time: summary.start_time,
+                        },
+                        Err(err) => DiveMatchStatus::NotFound(err.to_string()),
+                    },
+                    Err(err) => DiveMatchStatus::NotFound(err.to_string()),
+                };
+                results.push((path, status));
+            }
+            send_event(evt_tx, ctx, WorkerEvent::DiveMatchesChecked { results });
         }
         WorkerCommand::Shutdown => {}
     }

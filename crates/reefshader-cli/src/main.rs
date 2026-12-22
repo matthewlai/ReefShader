@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use reefshader_core::config::ProcessingConfig;
+use reefshader_core::config::{
+    DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight, ProcessingConfig,
+};
+use reefshader_core::overlay::parse_tz_offset_mins;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,6 +89,43 @@ struct Cli {
     /// Force CPU colour processing instead of wgpu GPU compute
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     cpu: bool,
+
+    /// Subsurface Git dive log directory (enables dive telemetry overlay)
+    #[arg(long)]
+    dive_log: Option<PathBuf>,
+
+    /// Dive telemetry overlay layout (comma = same line, '|' = new line;
+    /// fields: dive_site_name, depth, local_date, local_time)
+    #[arg(long, default_value = DEFAULT_DIVE_OVERLAY_FORMAT)]
+    dive_overlay_format: String,
+
+    /// Font family name for the dive telemetry overlay (bundled or installed system font)
+    #[arg(long, default_value = DEFAULT_DIVE_OVERLAY_FONT)]
+    dive_overlay_font: String,
+
+    /// Relative font size multiplier for the dive telemetry overlay (e.g. 0.8, 1.0, 1.5)
+    #[arg(long, default_value_t = 1.0)]
+    dive_overlay_font_scale: f32,
+
+    /// Font weight for the dive telemetry overlay (thin, light, regular, medium, semibold, bold, extrabold)
+    #[arg(long, default_value = "light")]
+    dive_overlay_font_weight: String,
+
+    /// Timezone of timestamps stored by the dive computer in Subsurface (e.g. UTC, +10:00, -05:00)
+    #[arg(long, default_value = "+00:00", allow_hyphen_values = true)]
+    computer_tz: String,
+
+    /// Timezone of the camera's creation_time metadata clock (e.g. UTC, +10:00, -05:00)
+    #[arg(long, default_value = "+00:00", allow_hyphen_values = true)]
+    camera_tz: String,
+
+    /// Display timezone used for the local_time overlay field (e.g. UTC, +10:00, -05:00)
+    #[arg(long, default_value = "+00:00", allow_hyphen_values = true)]
+    display_tz: String,
+
+    /// Fine clock-drift offset in seconds when matching video to dive log
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    dive_time_offset: f64,
 }
 
 fn main() -> Result<()> {
@@ -115,6 +155,20 @@ fn main() -> Result<()> {
     config.encode.codec = cli.codec;
     config.encode.bitrate_mbps = cli.bitrate;
     config.force_cpu = cli.cpu;
+
+    if let Some(dive_log_dir) = cli.dive_log {
+        config.dive_overlay.enabled = true;
+        config.dive_overlay.dive_log_dir = Some(dive_log_dir);
+        config.dive_overlay.format = cli.dive_overlay_format;
+        config.dive_overlay.font_family = cli.dive_overlay_font;
+        config.dive_overlay.font_scale = cli.dive_overlay_font_scale;
+        config.dive_overlay.font_weight = OverlayFontWeight::parse(&cli.dive_overlay_font_weight)
+            .map_err(anyhow::Error::msg)?;
+        config.dive_overlay.computer_tz_offset_mins = parse_tz_offset_mins(&cli.computer_tz)?;
+        config.dive_overlay.camera_tz_offset_mins = parse_tz_offset_mins(&cli.camera_tz)?;
+        config.dive_overlay.display_tz_offset_mins = parse_tz_offset_mins(&cli.display_tz)?;
+        config.dive_overlay.clock_offset_secs = cli.dive_time_offset;
+    }
 
     let summary = reefshader_core::process_video(&cli.input, &cli.output, &config)?;
     println!(
@@ -174,5 +228,38 @@ mod tests {
         assert!(!cli.underwater);
         assert!(cli.side_by_side);
         assert!(cli.cpu);
+    }
+
+    #[test]
+    fn dive_overlay_flags_parse_with_independent_timezones() {
+        let cli = Cli::try_parse_from([
+            "reefshader",
+            "-i",
+            "in.mp4",
+            "-o",
+            "out.mp4",
+            "--dive-log",
+            "test_files/subsurface_dives",
+            "--dive-overlay-format",
+            "dive_site_name,depth|local_time",
+            "--computer-tz",
+            "+00:00",
+            "--camera-tz",
+            "-05:00",
+            "--display-tz",
+            "+10:00",
+            "--dive-time-offset",
+            "-2.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.dive_log.as_deref(),
+            Some(std::path::Path::new("test_files/subsurface_dives"))
+        );
+        assert_eq!(cli.dive_overlay_format, "dive_site_name,depth|local_time");
+        assert_eq!(parse_tz_offset_mins(&cli.computer_tz).unwrap(), 0);
+        assert_eq!(parse_tz_offset_mins(&cli.camera_tz).unwrap(), -300);
+        assert_eq!(parse_tz_offset_mins(&cli.display_tz).unwrap(), 600);
+        assert!((cli.dive_time_offset - (-2.5)).abs() < 1e-6);
     }
 }

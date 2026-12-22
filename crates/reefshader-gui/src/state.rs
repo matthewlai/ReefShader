@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use reefshader_core::config::{
-    ColourNormConfig, EncodeConfig, GammaConfig, GyroflowConfig, OutputConfig, ProcessingConfig,
-    ScalingConfig,
+    ColourNormConfig, DiveOverlayConfig, EncodeConfig, GammaConfig, GyroflowConfig, OutputConfig,
+    ProcessingConfig, ScalingConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,8 @@ pub struct GlobalExportConfig {
     pub scaling: ScalingConfig,
     pub output: OutputConfig,
     pub encode: EncodeConfig,
+    #[serde(default)]
+    pub dive_overlay: DiveOverlayConfig,
     pub force_cpu: bool,
 }
 
@@ -77,6 +79,7 @@ impl Default for GlobalExportConfig {
             scaling: ScalingConfig::default(),
             output: OutputConfig::default(),
             encode: EncodeConfig::default(),
+            dive_overlay: DiveOverlayConfig::default(),
             force_cpu: false,
         }
     }
@@ -90,8 +93,25 @@ pub fn build_processing_config(look: &ClipLook, global: &GlobalExportConfig) -> 
         gyroflow: look.gyroflow.clone(),
         output: global.output.clone(),
         encode: global.encode.clone(),
+        dive_overlay: global.dive_overlay.clone(),
         force_cpu: global.force_cpu,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiveMatchStatus {
+    /// Dive overlay is disabled or no Subsurface log folder is configured.
+    NotConfigured,
+    /// Background worker is currently checking this clip against the dive log.
+    Checking,
+    /// A matching dive was found for this clip.
+    Found {
+        dive_number: Option<u32>,
+        site_name: Option<String>,
+        start_time: String,
+    },
+    /// No matching dive was found (or metadata/log loading failed).
+    NotFound(String),
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +120,7 @@ pub struct FileEntry {
     pub export_enabled: bool,
     pub look: ClipLook,
     pub status: FileStatus,
+    pub dive_match: DiveMatchStatus,
 }
 
 impl FileEntry {
@@ -109,6 +130,7 @@ impl FileEntry {
             export_enabled: true,
             look: ClipLook::default(),
             status: FileStatus::Idle,
+            dive_match: DiveMatchStatus::NotConfigured,
         }
     }
 
@@ -118,6 +140,7 @@ impl FileEntry {
             export_enabled: true,
             look,
             status: FileStatus::Idle,
+            dive_match: DiveMatchStatus::NotConfigured,
         }
     }
 }

@@ -14,12 +14,14 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/matthewlai/ReefShader"
 
 [workspace.dependencies]
+ab_glyph = "0.2"
 anyhow = "1.0"
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 eframe = { version = "0.38", features = ["wgpu", "persistence"] }
 egui = "0.38"
 env_logger = "0.11"
+epaint_default_fonts = "0.38"
 ffmpeg-next = "9.1"
 gyroflow-core = { git = "https://github.com/gyroflow/gyroflow.git", rev = "a298bec3844c0bf070ad001080ec67a411a68791" }
 log = "0.4"
@@ -27,6 +29,7 @@ png = "0.18"
 pollster = "1.0"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0" }
 thiserror = "2.0"
+ttf-parser = "0.25"
 wgpu = "30.0"

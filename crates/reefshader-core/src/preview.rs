@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::colour::ColourPipeline;
-use crate::config::{FixedColourNorm, GyroflowConfig, ProcessingConfig};
+use crate::config::{DiveOverlayConfig, FixedColourNorm, GyroflowConfig, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
+use crate::overlay::DiveOverlayRenderer;
 use crate::stabilize::Stabilizer;
 use crate::video::{VideoMetadata, compute_output_dimensions, probe_video};
 
@@ -114,6 +115,18 @@ struct CachedStabilizer {
 }
 
 #[cfg(feature = "ffmpeg")]
+struct CachedDiveLog {
+    dir: PathBuf,
+    log: reefshader_dive::DiveLog,
+}
+
+#[cfg(feature = "ffmpeg")]
+struct CachedOverlay {
+    config: DiveOverlayConfig,
+    renderer: DiveOverlayRenderer,
+}
+
+#[cfg(feature = "ffmpeg")]
 pub struct PreviewSession {
     path: PathBuf,
     metadata: VideoMetadata,
@@ -131,6 +144,8 @@ pub struct PreviewSession {
     src_rgba_frame: Option<ffmpeg_next::frame::Video>,
     cached_frame: Option<CachedRawFrame>,
     stabilizer: Option<CachedStabilizer>,
+    dive_log_cache: Option<CachedDiveLog>,
+    overlay_cache: Option<CachedOverlay>,
     stab_src_scratch: Vec<u16>,
     out_rgba_buf: Vec<u16>,
     raw_preview_buf: Vec<u16>,
@@ -189,6 +204,8 @@ impl PreviewSession {
             src_rgba_frame: None,
             cached_frame: None,
             stabilizer: None,
+            dive_log_cache: None,
+            overlay_cache: None,
             stab_src_scratch: Vec::new(),
             out_rgba_buf: Vec::new(),
             raw_preview_buf: Vec::new(),
@@ -464,6 +481,52 @@ impl PreviewSession {
                 .and_then(|s| s.stabilizer.lens_profile_name())
         };
 
+        if config.dive_overlay.enabled {
+            let log_dir = config.dive_overlay.dive_log_dir.as_deref().ok_or_else(|| {
+                ReefShaderError::Message(
+                    "Dive overlay is enabled, but no Subsurface dive log directory was configured"
+                        .to_string(),
+                )
+            })?;
+            let needs_log = self
+                .dive_log_cache
+                .as_ref()
+                .is_none_or(|c| c.dir != log_dir);
+            if needs_log {
+                let log = reefshader_dive::DiveLog::load_dir(log_dir)?;
+                self.dive_log_cache = Some(CachedDiveLog {
+                    dir: log_dir.to_path_buf(),
+                    log,
+                });
+                self.overlay_cache = None;
+            }
+            let needs_renderer = self
+                .overlay_cache
+                .as_ref()
+                .is_none_or(|c| c.config != config.dive_overlay);
+            if needs_renderer {
+                let log = &self.dive_log_cache.as_ref().unwrap().log;
+                let renderer = DiveOverlayRenderer::prepare_with_log(
+                    &self.path,
+                    self.metadata.creation_time.as_deref(),
+                    &config.dive_overlay,
+                    log,
+                )?;
+                self.overlay_cache = Some(CachedOverlay {
+                    config: config.dive_overlay.clone(),
+                    renderer,
+                });
+            }
+            let frame_time_secs = (timestamp_us as f64) / 1_000_000.0;
+            self.overlay_cache
+                .as_mut()
+                .unwrap()
+                .renderer
+                .composite_rgba16(&mut self.out_rgba_buf, out_w, out_h, frame_time_secs)?;
+        } else {
+            self.overlay_cache = None;
+        }
+
         let processed_rgba8 = rgba16_to_rgba8(&self.out_rgba_buf);
         let original_rgba8 = rgba16_to_rgba8(&self.raw_preview_buf);
 
@@ -697,6 +760,16 @@ pub fn export_snapshot_png(
         to_out_rgba.run(&decoded, &mut out_rgba_frame)?;
         crate::video::copy_frame_to_rgba16_buf(&out_rgba_frame, out_w, out_h, &mut out_rgba_buf);
         pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
+    }
+
+    if config.dive_overlay.enabled {
+        let mut renderer = DiveOverlayRenderer::prepare(
+            input,
+            meta.creation_time.as_deref(),
+            &config.dive_overlay,
+        )?;
+        let frame_time_secs = (frame_ts_us as f64) / 1_000_000.0;
+        renderer.composite_rgba16(&mut out_rgba_buf, out_w, out_h, frame_time_secs)?;
     }
 
     let rgba8 = rgba16_to_rgba8(&out_rgba_buf);
