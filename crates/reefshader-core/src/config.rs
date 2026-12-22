@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessingConfig {
     pub scaling: ScalingConfig,
+    #[serde(default)]
+    pub lut: LutConfig,
     pub gamma: GammaConfig,
     pub colour_norm: ColourNormConfig,
     pub gyroflow: GyroflowConfig,
@@ -19,6 +21,7 @@ impl Default for ProcessingConfig {
     fn default() -> Self {
         Self {
             scaling: ScalingConfig::default(),
+            lut: LutConfig::default(),
             gamma: GammaConfig::default(),
             colour_norm: ColourNormConfig::default(),
             gyroflow: GyroflowConfig::default(),
@@ -28,6 +31,13 @@ impl Default for ProcessingConfig {
             force_cpu: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LutConfig {
+    pub enabled: bool,
+    /// Path to an Adobe/Resolve `.cube` 3D LUT file applied as the first colour stage.
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +66,7 @@ impl Default for GammaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            gamma: 1.25,
+            gamma: 1.0,
         }
     }
 }
@@ -87,13 +97,13 @@ impl Default for ColourNormConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_gain: 3.0,
+            max_gain: 10.0,
             temporal_smoothing: 0.95,
             downsample_win: 4,
             quantile_low: 0.0005,
             quantile_high: 0.995,
-            blackpoint: 0.1,
-            whitepoint: 0.9,
+            blackpoint: 0.0,
+            whitepoint: 1.0,
             fixed: None,
         }
     }
@@ -286,8 +296,10 @@ mod tests {
         assert!(cfg.gyroflow.enabled);
         assert!(cfg.gyroflow.underwater);
         assert!((cfg.gyroflow.light_refraction_coefficient - 1.33).abs() < 1e-6);
-        assert!((cfg.colour_norm.max_gain - 3.0).abs() < 1e-6);
-        assert!((cfg.gamma.gamma - 1.25).abs() < 1e-6);
+        assert!((cfg.colour_norm.max_gain - 10.0).abs() < 1e-6);
+        assert!((cfg.colour_norm.blackpoint - 0.0).abs() < 1e-6);
+        assert!((cfg.colour_norm.whitepoint - 1.0).abs() < 1e-6);
+        assert!((cfg.gamma.gamma - 1.0).abs() < 1e-6);
         assert!((cfg.gyroflow.smoothness - 0.7).abs() < 1e-6);
         assert_eq!(cfg.encode.bitrate_mbps, 20);
         assert!(cfg.encode.codec.is_none());

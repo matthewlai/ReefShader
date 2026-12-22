@@ -26,12 +26,16 @@ struct Cli {
     #[arg(long)]
     width: Option<u32>,
 
+    /// Optional .cube 3D LUT file applied as the first colour processing stage
+    #[arg(long)]
+    lut: Option<PathBuf>,
+
     /// Enable automatic colour normalisation
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
     colour_norm: bool,
 
     /// Maximum per-channel normalisation gain
-    #[arg(long, default_value_t = 3.0)]
+    #[arg(long, default_value_t = 10.0)]
     max_gain: f32,
 
     /// Temporal smoothing factor in [0.0, 1.0)
@@ -43,7 +47,7 @@ struct Cli {
     enable_gamma: bool,
 
     /// Gamma exponent
-    #[arg(long, default_value_t = 1.25)]
+    #[arg(long, default_value_t = 1.0)]
     gamma: f32,
 
     /// Enable Gyroflow stabilisation
@@ -139,6 +143,10 @@ fn main() -> Result<()> {
         config.scaling.enabled = true;
         config.scaling.width = Some(width);
     }
+    if let Some(lut_path) = cli.lut {
+        config.lut.enabled = true;
+        config.lut.path = Some(lut_path);
+    }
     config.colour_norm.enabled = cli.colour_norm;
     config.colour_norm.max_gain = cli.max_gain;
     config.colour_norm.temporal_smoothing = cli.temporal_smoothing;
@@ -196,8 +204,8 @@ mod tests {
         assert!(cli.enable_gamma);
         assert!(cli.gyroflow);
         assert!(cli.underwater);
-        assert!((cli.max_gain - 3.0).abs() < 1e-6);
-        assert!((cli.gamma - 1.25).abs() < 1e-6);
+        assert!((cli.max_gain - 10.0).abs() < 1e-6);
+        assert!((cli.gamma - 1.0).abs() < 1e-6);
         assert!((cli.smoothness - 0.7).abs() < 1e-6);
         assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);
         assert!(cli.horizon_lock.is_none());

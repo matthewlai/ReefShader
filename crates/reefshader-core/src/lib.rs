@@ -2,6 +2,7 @@ pub mod colour;
 pub mod config;
 pub mod error;
 pub mod gpu;
+pub mod lut;
 pub mod overlay;
 pub mod preview;
 pub mod stabilize;

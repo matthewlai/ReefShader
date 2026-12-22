@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -5,9 +6,35 @@ use bytemuck::{Pod, Zeroable};
 use crate::config::{ColourNormConfig, FixedColourNorm, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
+use crate::lut::Lut3D;
 
 const HIST_BINS: usize = 4096;
 const HIST_LEN: usize = 3 * HIST_BINS;
+
+// ITU-R BT.709-6 continuous transfer function constants (matching colour_correct.wgsl).
+const REC709_ALPHA: f32 = 1.0992968;
+const REC709_BETA: f32 = 0.01805397;
+const REC709_BETA_OETF: f32 = 0.08124286; // 4.5 * REC709_BETA
+
+#[inline]
+pub fn rec709_to_linear(v: f32) -> f32 {
+    let x = v.clamp(0.0, 1.0);
+    if x < REC709_BETA_OETF {
+        x / 4.5
+    } else {
+        ((x + (REC709_ALPHA - 1.0)) / REC709_ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+#[inline]
+pub fn linear_to_rec709(v: f32) -> f32 {
+    let x = v.clamp(0.0, 1.0);
+    if x < REC709_BETA {
+        4.5 * x
+    } else {
+        REC709_ALPHA * x.powf(0.45) - (REC709_ALPHA - 1.0)
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -21,10 +48,13 @@ struct ShaderParams {
     gamma_enabled: u32,
     side_by_side: u32,
     gamma: f32,
-    blackpoint: f32,
-    _pad0: [f32; 2],
-    mins: [f32; 4],
-    gains: [f32; 4],
+    blackpoint_lin: f32,
+    lut_enabled: u32,
+    lut_size: u32,
+    mins_lin: [f32; 4],
+    gains_lin: [f32; 4],
+    lut_domain_min: [f32; 4],
+    lut_domain_max: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +115,7 @@ impl ColourBackend {
 pub struct ColourPipeline {
     backend: PipelineBackend,
     state: ColourState,
+    lut_cache: Option<(PathBuf, Lut3D)>,
 }
 
 enum PipelineBackend {
@@ -99,6 +130,7 @@ impl ColourPipeline {
             return Ok(Self {
                 backend: PipelineBackend::Cpu,
                 state: ColourState::default(),
+                lut_cache: None,
             });
         }
 
@@ -112,6 +144,7 @@ impl ColourPipeline {
         Ok(Self {
             backend: PipelineBackend::Gpu(engine),
             state: ColourState::default(),
+            lut_cache: None,
         })
     }
 
@@ -162,13 +195,37 @@ impl ColourPipeline {
             )));
         }
 
+        let active_lut: Option<(&PathBuf, &Lut3D)> = if config.lut.enabled {
+            let path = config.lut.path.as_ref().ok_or_else(|| {
+                ReefShaderError::Message(
+                    "Input LUT is enabled, but no .cube LUT file was selected".to_string(),
+                )
+            })?;
+            let needs_load = self
+                .lut_cache
+                .as_ref()
+                .is_none_or(|(cached_path, _)| cached_path != path);
+            if needs_load {
+                let lut = Lut3D::load_cube(path)?;
+                self.lut_cache = Some((path.clone(), lut));
+            }
+            self.lut_cache.as_ref().map(|(p, l)| (p, l))
+        } else {
+            None
+        };
+
         match &mut self.backend {
             PipelineBackend::Gpu(engine) => {
-                engine.process_rgba16(pixels, width, height, config, &mut self.state)
+                engine.process_rgba16(pixels, width, height, config, active_lut, &mut self.state)
             }
-            PipelineBackend::Cpu => {
-                process_rgba16_cpu(pixels, width, height, config, &mut self.state)
-            }
+            PipelineBackend::Cpu => process_rgba16_cpu(
+                pixels,
+                width,
+                height,
+                config,
+                active_lut.map(|(_, l)| l),
+                &mut self.state,
+            ),
         }
     }
 }
@@ -245,11 +302,15 @@ fn compute_mins_and_gains(
     state.prev_mins = Some(curr_mins);
     state.prev_maxs = Some(curr_maxs);
 
-    let span = cfg.whitepoint - cfg.blackpoint;
+    let black_lin = rec709_to_linear(cfg.blackpoint);
+    let white_lin = rec709_to_linear(cfg.whitepoint);
+    let span_lin = white_lin - black_lin;
     let mut gains = [1.0f32; 3];
     for c in 0..3 {
-        let range = (curr_maxs[c] - curr_mins[c]).max(1e-6);
-        gains[c] = (span / range).min(cfg.max_gain);
+        let min_lin = rec709_to_linear(curr_mins[c]);
+        let max_lin = rec709_to_linear(curr_maxs[c]);
+        let range_lin = (max_lin - min_lin).max(1e-6);
+        gains[c] = (span_lin / range_lin).min(cfg.max_gain);
     }
 
     Ok((curr_mins, curr_maxs, gains))
@@ -268,7 +329,9 @@ fn compute_fixed_mins_and_gains(
             cfg.whitepoint, cfg.blackpoint
         )));
     }
-    let span = cfg.whitepoint - cfg.blackpoint;
+    let black_lin = rec709_to_linear(cfg.blackpoint);
+    let white_lin = rec709_to_linear(cfg.whitepoint);
+    let span_lin = white_lin - black_lin;
     let mut gains = [1.0f32; 3];
     for c in 0..3 {
         if !fixed.mins[c].is_finite() || !fixed.maxs[c].is_finite() {
@@ -283,7 +346,9 @@ fn compute_fixed_mins_and_gains(
                 fixed.maxs[c], fixed.mins[c]
             )));
         }
-        gains[c] = span / (fixed.maxs[c] - fixed.mins[c]).max(1e-6);
+        let min_lin = rec709_to_linear(fixed.mins[c]);
+        let max_lin = rec709_to_linear(fixed.maxs[c]);
+        gains[c] = span_lin / (max_lin - min_lin).max(1e-6);
     }
     Ok((fixed.mins, fixed.maxs, gains))
 }
@@ -293,6 +358,7 @@ pub fn process_rgba16_cpu(
     width: u32,
     height: u32,
     config: &ProcessingConfig,
+    lut: Option<&Lut3D>,
     state: &mut ColourState,
 ) -> Result<()> {
     let w = width as usize;
@@ -326,14 +392,22 @@ pub fn process_rgba16_cpu(
                         for dx in 0..win {
                             let cx = (base_x + dx).min(w - 1);
                             let off = (cy * w + cx) * 4;
-                            sum[0] += pixels[off] as f32 * inv_65535;
-                            sum[1] += pixels[off + 1] as f32 * inv_65535;
-                            sum[2] += pixels[off + 2] as f32 * inv_65535;
+                            let mut rgb = [
+                                pixels[off] as f32 * inv_65535,
+                                pixels[off + 1] as f32 * inv_65535,
+                                pixels[off + 2] as f32 * inv_65535,
+                            ];
+                            if let Some(l) = lut {
+                                rgb = l.sample(rgb);
+                            }
+                            sum[0] += rec709_to_linear(rgb[0]);
+                            sum[1] += rec709_to_linear(rgb[1]);
+                            sum[2] += rec709_to_linear(rgb[2]);
                         }
                     }
                     for c in 0..3 {
-                        let avg = (sum[c] / block_area).clamp(0.0, 1.0);
-                        let bin = (avg * bin_scale).round() as usize;
+                        let avg_709 = linear_to_rec709((sum[c] / block_area).clamp(0.0, 1.0));
+                        let bin = (avg_709 * bin_scale).round() as usize;
                         hist[c * HIST_BINS + bin.min(HIST_BINS - 1)] += 1;
                     }
                 }
@@ -348,12 +422,18 @@ pub fn process_rgba16_cpu(
     state.last_maxs = maxs;
     state.last_gains = gains;
 
+    let mins_lin = [
+        rec709_to_linear(mins[0]),
+        rec709_to_linear(mins[1]),
+        rec709_to_linear(mins[2]),
+    ];
+    let blackpoint_lin = rec709_to_linear(norm.blackpoint);
+
     let inv_65535 = 1.0 / 65535.0;
     let half_w = w / 2;
     let gamma = config.gamma.gamma;
     let gamma_enabled = config.gamma.enabled;
     let norm_enabled = norm.enabled;
-    let blackpoint = norm.blackpoint;
     let side_by_side = config.output.side_by_side;
 
     for y in 0..h {
@@ -363,11 +443,21 @@ pub fn process_rgba16_cpu(
                 continue;
             }
             let off = row_off + x * 4;
+            let mut rgb = [
+                pixels[off] as f32 * inv_65535,
+                pixels[off + 1] as f32 * inv_65535,
+                pixels[off + 2] as f32 * inv_65535,
+            ];
+            if let Some(l) = lut {
+                rgb = l.sample(rgb);
+            }
             for c in 0..3 {
-                let mut v = pixels[off + c] as f32 * inv_65535;
+                // Rec.709 EOTF -> linear-light colour norm -> Rec.709 OETF -> optional gamma
+                let mut v = rec709_to_linear(rgb[c]);
                 if norm_enabled {
-                    v = ((v - mins[c]) * gains[c] + blackpoint).clamp(0.0, 1.0);
+                    v = ((v - mins_lin[c]) * gains[c] + blackpoint_lin).clamp(0.0, 1.0);
                 }
+                v = linear_to_rec709(v);
                 if gamma_enabled {
                     v = v.max(0.0).powf(gamma);
                 }
@@ -396,6 +486,8 @@ struct GpuColourEngine {
     hist_pipeline: wgpu::ComputePipeline,
     apply_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    lut_buf: wgpu::Buffer,
+    lut_key: Option<PathBuf>,
     buffers: Option<GpuBuffers>,
 }
 
@@ -455,6 +547,16 @@ impl GpuColourEngine {
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
@@ -488,16 +590,84 @@ impl GpuColourEngine {
                     cache: None,
                 });
 
+        let lut_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lut-dummy"),
+            size: std::mem::size_of::<[f32; 4]>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             ctx,
             hist_pipeline,
             apply_pipeline,
             bind_group_layout,
+            lut_buf,
+            lut_key: None,
             buffers: None,
         })
     }
 
-    fn ensure_buffers(&mut self, width: u32, height: u32) -> &GpuBuffers {
+    fn ensure_lut(&mut self, active_lut: Option<(&PathBuf, &Lut3D)>) -> bool {
+        let Some((path, lut)) = active_lut else {
+            return false;
+        };
+        if self.lut_key.as_ref() == Some(path) {
+            return false;
+        }
+        let byte_len = (lut.table.len() * std::mem::size_of::<[f32; 4]>()) as u64;
+        let new_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lut-3d-table"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.ctx
+            .queue
+            .write_buffer(&new_buf, 0, bytemuck::cast_slice(&lut.table));
+        self.lut_buf = new_buf;
+        self.lut_key = Some(path.clone());
+        true
+    }
+
+    fn make_bind_group(
+        &self,
+        params_buf: &wgpu::Buffer,
+        in_pixels: &wgpu::Buffer,
+        out_pixels: &wgpu::Buffer,
+        hist_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("colour-correct-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: in_pixels.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out_pixels.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: hist_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.lut_buf.as_entire_binding(),
+                    },
+                ],
+            })
+    }
+
+    fn ensure_buffers(&mut self, width: u32, height: u32, lut_rebound: bool) -> &GpuBuffers {
         let needs_alloc = match &self.buffers {
             Some(b) => b.width != width || b.height != height,
             None => true,
@@ -547,31 +717,8 @@ impl GpuColourEngine {
                 mapped_at_creation: false,
             });
 
-            let bind_group = self
-                .ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("colour-correct-bg"),
-                    layout: &self.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: in_pixels.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: out_pixels.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: hist_buf.as_entire_binding(),
-                        },
-                    ],
-                });
+            let bind_group =
+                self.make_bind_group(&params_buf, &in_pixels, &out_pixels, &hist_buf);
 
             self.buffers = Some(GpuBuffers {
                 width,
@@ -584,6 +731,11 @@ impl GpuColourEngine {
                 params_buf,
                 bind_group,
             });
+        } else if lut_rebound {
+            let b = self.buffers.as_ref().unwrap();
+            let new_bg =
+                self.make_bind_group(&b.params_buf, &b.in_pixels, &b.out_pixels, &b.hist_buf);
+            self.buffers.as_mut().unwrap().bind_group = new_bg;
         }
 
         self.buffers.as_ref().unwrap()
@@ -627,6 +779,7 @@ impl GpuColourEngine {
         width: u32,
         height: u32,
         config: &ProcessingConfig,
+        active_lut: Option<(&PathBuf, &Lut3D)>,
         state: &mut ColourState,
     ) -> Result<()> {
         if config.colour_norm.enabled && config.colour_norm.downsample_win == 0 {
@@ -642,6 +795,16 @@ impl GpuColourEngine {
         let ds_width = width.div_ceil(win);
         let ds_height = height.div_ceil(win);
 
+        let (lut_enabled, lut_size, lut_domain_min, lut_domain_max) = match active_lut {
+            Some((_, lut)) => (
+                1u32,
+                lut.size,
+                [lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], 0.0],
+                [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0],
+            ),
+            None => (0u32, 2u32, [0.0; 4], [1.0, 1.0, 1.0, 0.0]),
+        };
+
         let mut params = ShaderParams {
             width,
             height,
@@ -652,13 +815,17 @@ impl GpuColourEngine {
             gamma_enabled: u32::from(config.gamma.enabled),
             side_by_side: u32::from(config.output.side_by_side),
             gamma: config.gamma.gamma,
-            blackpoint: config.colour_norm.blackpoint,
-            _pad0: [0.0; 2],
-            mins: [0.0; 4],
-            gains: [1.0; 4],
+            blackpoint_lin: rec709_to_linear(config.colour_norm.blackpoint),
+            lut_enabled,
+            lut_size,
+            mins_lin: [0.0; 4],
+            gains_lin: [1.0; 4],
+            lut_domain_min,
+            lut_domain_max,
         };
 
-        let _ = self.ensure_buffers(width, height);
+        let lut_rebound = self.ensure_lut(active_lut);
+        let _ = self.ensure_buffers(width, height, lut_rebound);
         let bufs = self.buffers.as_ref().unwrap();
 
         self.ctx
@@ -668,8 +835,13 @@ impl GpuColourEngine {
         if config.colour_norm.enabled {
             if let Some(fixed) = config.colour_norm.fixed {
                 let (mins, maxs, gains) = compute_fixed_mins_and_gains(fixed, &config.colour_norm)?;
-                params.mins = [mins[0], mins[1], mins[2], 0.0];
-                params.gains = [gains[0], gains[1], gains[2], 1.0];
+                params.mins_lin = [
+                    rec709_to_linear(mins[0]),
+                    rec709_to_linear(mins[1]),
+                    rec709_to_linear(mins[2]),
+                    0.0,
+                ];
+                params.gains_lin = [gains[0], gains[1], gains[2], 1.0];
                 state.last_mins = mins;
                 state.last_maxs = maxs;
                 state.last_gains = gains;
@@ -711,8 +883,13 @@ impl GpuColourEngine {
                     &config.colour_norm,
                     state,
                 )?;
-                params.mins = [mins[0], mins[1], mins[2], 0.0];
-                params.gains = [gains[0], gains[1], gains[2], 1.0];
+                params.mins_lin = [
+                    rec709_to_linear(mins[0]),
+                    rec709_to_linear(mins[1]),
+                    rec709_to_linear(mins[2]),
+                    0.0,
+                ];
+                params.gains_lin = [gains[0], gains[1], gains[2], 1.0];
                 state.last_mins = mins;
                 state.last_maxs = maxs;
                 state.last_gains = gains;
@@ -801,6 +978,67 @@ mod tests {
     }
 
     #[test]
+    fn cpu_lut_runs_as_first_stage_before_colour_norm() {
+        let lut_path = std::env::temp_dir().join("reefshader_test_swap_rb.cube");
+        let cube = "\
+TITLE \"Swap RB\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+0.0 0.0 1.0
+0.0 1.0 0.0
+0.0 1.0 1.0
+1.0 0.0 0.0
+1.0 0.0 1.0
+1.0 1.0 0.0
+1.0 1.0 1.0
+";
+        std::fs::write(&lut_path, cube).unwrap();
+
+        let w = 4u32;
+        let h = 4u32;
+        let mut pixels = vec![0u16; (w * h * 4) as usize];
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = (0.2 * 65535.0) as u16;
+            px[1] = (0.5 * 65535.0) as u16;
+            px[2] = (0.8 * 65535.0) as u16;
+            px[3] = 65535;
+        }
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.lut.enabled = true;
+        cfg.lut.path = Some(lut_path.clone());
+        cfg.colour_norm.enabled = false;
+        cfg.gamma.enabled = false;
+
+        let mut pipeline = ColourPipeline::new(true).unwrap();
+        pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
+
+        let _ = std::fs::remove_file(&lut_path);
+
+        // R and B should be swapped by the LUT.
+        let r = pixels[0] as f32 / 65535.0;
+        let g = pixels[1] as f32 / 65535.0;
+        let b = pixels[2] as f32 / 65535.0;
+        assert!((r - 0.8).abs() < 1e-3, "expected R~0.8, got {r}");
+        assert!((g - 0.5).abs() < 1e-3, "expected G~0.5, got {g}");
+        assert!((b - 0.2).abs() < 1e-3, "expected B~0.2, got {b}");
+    }
+
+    #[test]
+    fn rec709_eotf_oetf_roundtrips_cleanly() {
+        for i in 0..=1000 {
+            let v = i as f32 / 1000.0;
+            let lin = rec709_to_linear(v);
+            let back = linear_to_rec709(lin);
+            assert!(
+                (back - v).abs() < 1e-5,
+                "Rec.709 round-trip error at {v}: lin={lin}, back={back}"
+            );
+        }
+    }
+
+    #[test]
     fn temporal_smoothing_interpolates_gains() {
         let mut cfg = ColourNormConfig::default();
         cfg.temporal_smoothing = 0.5;
@@ -825,7 +1063,7 @@ mod tests {
 
     #[test]
     fn fixed_colour_norm_applies_exact_bounds_and_records_metrics() {
-        let mut pixels = vec![16384u16, 16384, 16384, 65535]; // 0.25 grey
+        let mut pixels = vec![16384u16, 16384, 16384, 65535]; // ~0.25 Rec.709 grey
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
         cfg.gamma.enabled = false;
@@ -833,17 +1071,28 @@ mod tests {
         cfg.colour_norm.whitepoint = 1.0;
         cfg.colour_norm.fixed = Some(FixedColourNorm {
             mins: [0.0, 0.0, 0.0],
-            maxs: [0.5, 1.0, 2.0],
+            maxs: [0.5, 1.0, 0.8],
         });
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, 1, 1, &cfg).unwrap();
 
-        assert_eq!(pipeline.last_gains(), [2.0, 1.0, 0.5]);
+        let expected_gains = [
+            1.0 / rec709_to_linear(0.5),
+            1.0 / rec709_to_linear(1.0),
+            1.0 / rec709_to_linear(0.8),
+        ];
+        for c in 0..3 {
+            assert!((pipeline.last_gains()[c] - expected_gains[c]).abs() < 1e-4);
+        }
         assert_eq!(pipeline.last_mins(), [0.0, 0.0, 0.0]);
-        assert_eq!(pipeline.last_maxs(), [0.5, 1.0, 2.0]);
-        assert!((pixels[0] as f32 / 65535.0 - 0.5).abs() < 0.01);
-        assert!((pixels[1] as f32 / 65535.0 - 0.25).abs() < 0.01);
-        assert!((pixels[2] as f32 / 65535.0 - 0.125).abs() < 0.01);
+        assert_eq!(pipeline.last_maxs(), [0.5, 1.0, 0.8]);
+
+        let in_lin = rec709_to_linear(16384.0 / 65535.0);
+        for c in 0..3 {
+            let expected_709 = linear_to_rec709((in_lin * expected_gains[c]).clamp(0.0, 1.0));
+            let actual_709 = pixels[c] as f32 / 65535.0;
+            assert!((actual_709 - expected_709).abs() < 1e-3);
+        }
     }
 }

@@ -260,6 +260,13 @@ fn open_video_encoder(
         video.set_width(width);
         video.set_height(height);
         video.set_format(ffmpeg_next::format::Pixel::YUV420P);
+        video.set_colorspace(ffmpeg_next::color::Space::BT709);
+        video.set_color_range(ffmpeg_next::color::Range::MPEG);
+        unsafe {
+            let ptr = video.as_mut_ptr();
+            (*ptr).color_primaries = ffmpeg_next::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*ptr).color_trc = ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+        }
         video.set_frame_rate(Some(fps_rational));
         video.set_time_base(enc_time_base);
         video.set_bit_rate((bitrate_mbps as usize) * 1_000_000);
@@ -323,6 +330,27 @@ pub fn available_encoders() -> Vec<EncoderInfo> {
         }
     }
     result
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn configure_sws_bt709(
+    scaler: &mut ffmpeg_next::software::scaling::Context,
+    src_full_range: bool,
+    dst_full_range: bool,
+) {
+    unsafe {
+        let coeffs = ffmpeg_next::ffi::sws_getCoefficients(ffmpeg_next::ffi::SWS_CS_ITU709);
+        ffmpeg_next::ffi::sws_setColorspaceDetails(
+            scaler.as_mut_ptr(),
+            coeffs,
+            i32::from(src_full_range),
+            coeffs,
+            i32::from(dst_full_range),
+            0,
+            1 << 16,
+            1 << 16,
+        );
+    }
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -589,12 +617,20 @@ pub fn transcode_video_with_progress(
         out_h,
         scaling::Flags::BILINEAR,
     )?;
+    configure_sws_bt709(&mut to_yuv_scaler, true, false);
 
     let mut decoded = frame::Video::empty();
     let mut src_rgba_frame: Option<frame::Video> = None;
     let mut out_rgba_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
     let mut raw_sbs_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
     let mut yuv_frame = frame::Video::new(ffmpeg_next::format::Pixel::YUV420P, out_w, out_h);
+    yuv_frame.set_color_space(ffmpeg_next::color::Space::BT709);
+    yuv_frame.set_color_range(ffmpeg_next::color::Range::MPEG);
+    unsafe {
+        let ptr = yuv_frame.as_mut_ptr();
+        (*ptr).color_primaries = ffmpeg_next::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+        (*ptr).color_trc = ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+    }
     let mut src_rgba_buf: Vec<u16> = Vec::new();
     let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     let mut raw_sbs_buf: Vec<u16> = Vec::new();
@@ -658,7 +694,7 @@ pub fn transcode_video_with_progress(
 
             if let Some(stab) = stabilizer {
                 if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                    to_rgba_scaler = Some(scaling::Context::get(
+                    let mut scaler = scaling::Context::get(
                         src_fmt,
                         src_w,
                         src_h,
@@ -666,7 +702,10 @@ pub fn transcode_video_with_progress(
                         src_w,
                         src_h,
                         scaling::Flags::BILINEAR,
-                    )?);
+                    )?;
+                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+                    configure_sws_bt709(&mut scaler, src_full, true);
+                    to_rgba_scaler = Some(scaler);
                     src_rgba_frame =
                         Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
                     to_rgba_src = Some((src_fmt, src_w, src_h));
@@ -725,7 +764,7 @@ pub fn transcode_video_with_progress(
                 }
             } else {
                 if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                    to_rgba_scaler = Some(scaling::Context::get(
+                    let mut scaler = scaling::Context::get(
                         src_fmt,
                         src_w,
                         src_h,
@@ -733,7 +772,10 @@ pub fn transcode_video_with_progress(
                         out_w,
                         out_h,
                         scaling::Flags::BILINEAR,
-                    )?);
+                    )?;
+                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+                    configure_sws_bt709(&mut scaler, src_full, true);
+                    to_rgba_scaler = Some(scaler);
                     to_rgba_src = Some((src_fmt, src_w, src_h));
                 }
 

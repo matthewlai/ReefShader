@@ -275,7 +275,7 @@ impl PreviewSession {
                 );
                 let key = (src_fmt, src_w, src_h, dst_w, dst_h);
                 if self.to_rgba_key != Some(key) {
-                    self.to_rgba_scaler = Some(scaling::Context::get(
+                    let mut scaler = scaling::Context::get(
                         src_fmt,
                         src_w,
                         src_h,
@@ -283,7 +283,10 @@ impl PreviewSession {
                         dst_w,
                         dst_h,
                         scaling::Flags::FAST_BILINEAR,
-                    )?);
+                    )?;
+                    let src_full = frame_to_scale.color_range() == ffmpeg_next::color::Range::JPEG;
+                    crate::video::configure_sws_bt709(&mut scaler, src_full, true);
+                    self.to_rgba_scaler = Some(scaler);
                     self.src_rgba_frame = Some(frame::Video::new(
                         ffmpeg_next::format::Pixel::RGBA64LE,
                         dst_w,
@@ -677,6 +680,8 @@ pub fn export_snapshot_png(
             src_h,
             scaling::Flags::BILINEAR,
         )?;
+        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+        crate::video::configure_sws_bt709(&mut to_src_rgba, src_full, true);
         let mut src_rgba_frame =
             frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h);
         to_src_rgba.run(&decoded, &mut src_rgba_frame)?;
@@ -755,6 +760,8 @@ pub fn export_snapshot_png(
             out_h,
             scaling::Flags::BILINEAR,
         )?;
+        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+        crate::video::configure_sws_bt709(&mut to_out_rgba, src_full, true);
         let mut out_rgba_frame =
             frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
         to_out_rgba.run(&decoded, &mut out_rgba_frame)?;

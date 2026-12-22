@@ -87,6 +87,57 @@ pub fn show_config_panel(
                 ui.separator();
 
                 if let Some(config) = clip_look {
+                // 0. Input LUT (first colour stage, e.g. D-Log M -> Rec.709)
+                section_frame(ui, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut config.lut.enabled,
+                            RichText::new("Input LUT").strong(),
+                        )
+                        .changed()
+                    {
+                        preview_changed = true;
+                    }
+
+                    ui.add_enabled_ui(config.lut.enabled, |ui| {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("LUT File:");
+                            let label = config
+                                .lut
+                                .path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Not selected".to_string());
+                            ui.label(RichText::new(label).small().weak());
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Browse .cube…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Select 3D LUT (.cube)")
+                                    .add_filter("3D LUT (.cube)", &["cube"])
+                                    .pick_file()
+                                {
+                                    config.lut.path = Some(path);
+                                    preview_changed = true;
+                                }
+                            }
+                            if config.lut.path.is_some() && ui.small_button("Clear").clicked() {
+                                config.lut.path = None;
+                                preview_changed = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Applied before colour normalisation and gamma.")
+                                .small()
+                                .weak(),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+
                 // 1. Colour Normalisation
                 section_frame(ui, |ui| {
                     if ui
