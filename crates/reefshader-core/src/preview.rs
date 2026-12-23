@@ -588,6 +588,7 @@ impl PreviewSession {
     ) -> Result<FixedColourNorm> {
         let mut auto_cfg = config.clone();
         auto_cfg.colour_norm.enabled = true;
+        auto_cfg.colour_norm.method = crate::config::ColourNormMethod::Udcp;
         auto_cfg.colour_norm.fixed = None;
         let frame = self.render_current_frame(&auto_cfg, pipeline, max_preview_size, false)?;
         Ok(frame.colour_params)

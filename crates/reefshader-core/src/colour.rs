@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::ancuti::{AncutiTemporalState, apply_ancuti_rgb};
 use crate::config::{
-    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, DetectedColourProfile,
-    FixedColourNorm, LutSource, ProcessingConfig,
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, ColourNormMethod,
+    DetectedColourProfile, FixedColourNorm, LutSource, ProcessingConfig,
 };
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
@@ -127,6 +128,7 @@ pub struct ColourState {
     last_gains: [f32; 3],
     last_colour_params: FixedColourNorm,
     last_exposure_gain: f32,
+    ancuti_state: AncutiTemporalState,
 }
 
 impl Default for ColourState {
@@ -141,6 +143,7 @@ impl Default for ColourState {
             last_gains: [1.0; 3],
             last_colour_params: FixedColourNorm::default(),
             last_exposure_gain: 1.0,
+            ancuti_state: AncutiTemporalState::default(),
         }
     }
 }
@@ -151,6 +154,7 @@ impl ColourState {
         self.prev_maxs = None;
         self.prev_wb = None;
         self.prev_luma_bounds = None;
+        self.ancuti_state.reset();
     }
 
     pub fn last_mins(&self) -> [f32; 3] {
@@ -303,6 +307,17 @@ impl ColourPipeline {
                 Ok(None) => None,
                 Err(msg) => return Err(ReefShaderError::Message(msg)),
             };
+
+        if config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti {
+            return process_rgba16_ancuti(
+                pixels,
+                width,
+                height,
+                config,
+                active_lut.map(|(_, l)| l),
+                &mut self.state,
+            );
+        }
 
         match &mut self.backend {
             PipelineBackend::Gpu(engine) => {
@@ -551,6 +566,64 @@ fn compute_fixed_colour_params(
         wb_gains[2] * exposure_gain,
     ];
     Ok((wb_gains, luma_min_lin, exposure_gain, display_gains))
+}
+
+pub fn process_rgba16_ancuti(
+    pixels: &mut [u16],
+    width: u32,
+    height: u32,
+    config: &ProcessingConfig,
+    lut: Option<&Lut3D>,
+    state: &mut ColourState,
+) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let inv_65535 = 1.0 / 65535.0;
+
+    let mut rgb = vec![[0.0f32; 3]; w * h];
+    for i in 0..(w * h) {
+        let off = i * 4;
+        let mut px = [
+            pixels[off] as f32 * inv_65535,
+            pixels[off + 1] as f32 * inv_65535,
+            pixels[off + 2] as f32 * inv_65535,
+        ];
+        if let Some(l) = lut {
+            px = l.sample(px);
+        }
+        rgb[i] = px;
+    }
+
+    let wb_gains = apply_ancuti_rgb(&mut rgb, w, h, &config.colour_norm, &mut state.ancuti_state)?;
+    state.last_gains = wb_gains;
+    state.last_mins = [0.0; 3];
+    state.last_maxs = [1.0; 3];
+    state.last_colour_params = FixedColourNorm::default();
+    state.last_exposure_gain = 1.0;
+
+    let half_w = w / 2;
+    let side_by_side = config.output.side_by_side;
+    let gamma_enabled = config.gamma.enabled;
+    let gamma = config.gamma.gamma;
+
+    for y in 0..h {
+        let row_off = y * w * 4;
+        for x in 0..w {
+            if side_by_side && x >= half_w {
+                continue;
+            }
+            let off = row_off + x * 4;
+            let p = rgb[y * w + x];
+            for c in 0..3 {
+                let mut v = p[c].clamp(0.0, 1.0);
+                if gamma_enabled {
+                    v = v.powf(gamma);
+                }
+                pixels[off + c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn process_rgba16_cpu(
@@ -1268,6 +1341,7 @@ mod tests {
         cfg.force_cpu = true;
         cfg.gamma.enabled = false;
         cfg.output.side_by_side = true;
+        cfg.colour_norm.method = ColourNormMethod::Udcp;
         cfg.colour_norm.downsample_win = 1;
         cfg.colour_norm.dehaze = 0.0;
         cfg.colour_norm.highlight_rolloff = 1.0;
@@ -1383,6 +1457,7 @@ LUT_3D_SIZE 2
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
         cfg.gamma.enabled = false;
+        cfg.colour_norm.method = ColourNormMethod::Udcp;
         cfg.colour_norm.dehaze = 0.0;
         cfg.colour_norm.highlight_rolloff = 1.0;
         let fixed = FixedColourNorm {

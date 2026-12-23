@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use reefshader_core::config::{
-    ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight,
-    ProcessingConfig,
+    ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT,
+    OverlayFontWeight, ProcessingConfig,
 };
 use reefshader_core::overlay::parse_tz_offset_mins;
 
@@ -39,6 +39,26 @@ struct Cli {
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
     colour_norm: bool,
 
+    /// Colour normalisation method: ancuti or udcp
+    #[arg(long, default_value = "ancuti")]
+    colour_method: String,
+
+    /// Ancuti (2018) red/blue channel compensation strength
+    #[arg(long, default_value_t = 0.60)]
+    ancuti_compensation: f32,
+
+    /// Ancuti (2018) gamma contrast exponent for the first fusion input
+    #[arg(long, default_value_t = 1.65)]
+    ancuti_gamma: f32,
+
+    /// Ancuti (2018) unsharp-mask sharpening strength for the second fusion input
+    #[arg(long, default_value_t = 0.85)]
+    ancuti_sharpen: f32,
+
+    /// Ancuti (2018) multi-scale pyramid levels (1..=8)
+    #[arg(long, default_value_t = 3)]
+    ancuti_levels: u32,
+
     /// Maximum automatic luminance exposure gain
     #[arg(long, default_value_t = 3.0)]
     max_gain: f32,
@@ -60,7 +80,7 @@ struct Cli {
     enable_gamma: bool,
 
     /// Gamma exponent
-    #[arg(long, default_value_t = 1.03)]
+    #[arg(long, default_value_t = 1.0)]
     gamma: f32,
 
     /// Enable Gyroflow stabilisation
@@ -164,6 +184,12 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
     }
     config.colour_norm.enabled = cli.colour_norm;
+    config.colour_norm.method =
+        ColourNormMethod::parse(&cli.colour_method).map_err(|e| anyhow::anyhow!(e))?;
+    config.colour_norm.ancuti.compensation = cli.ancuti_compensation;
+    config.colour_norm.ancuti.gamma_contrast = cli.ancuti_gamma;
+    config.colour_norm.ancuti.sharpen_strength = cli.ancuti_sharpen;
+    config.colour_norm.ancuti.pyramid_levels = cli.ancuti_levels;
     config.colour_norm.max_gain = cli.max_gain;
     config.colour_norm.dehaze = cli.dehaze;
     config.colour_norm.highlight_rolloff = cli.highlight_rolloff;
@@ -225,7 +251,8 @@ mod tests {
         assert!((cli.max_gain - 3.0).abs() < 1e-6);
         assert!((cli.dehaze - 0.50).abs() < 1e-6);
         assert!((cli.highlight_rolloff - 0.78).abs() < 1e-6);
-        assert!((cli.gamma - 1.03).abs() < 1e-6);
+        assert_eq!(cli.colour_method, "ancuti");
+        assert!((cli.gamma - 1.0).abs() < 1e-6);
         assert!((cli.smoothness - 0.7).abs() < 1e-6);
         assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);
         assert!(cli.horizon_lock.is_none());

@@ -126,6 +126,27 @@ fn main() {
                 i += 1;
                 cfg.colour_norm.max_channel_ratio = args[i].parse().unwrap();
             }
+            "--method" => {
+                i += 1;
+                cfg.colour_norm.method =
+                    reefshader_core::config::ColourNormMethod::parse(&args[i]).unwrap();
+            }
+            "--ancuti-compensation" => {
+                i += 1;
+                cfg.colour_norm.ancuti.compensation = args[i].parse().unwrap();
+            }
+            "--ancuti-gamma" => {
+                i += 1;
+                cfg.colour_norm.ancuti.gamma_contrast = args[i].parse().unwrap();
+            }
+            "--ancuti-sharpen" => {
+                i += 1;
+                cfg.colour_norm.ancuti.sharpen_strength = args[i].parse().unwrap();
+            }
+            "--ancuti-levels" => {
+                i += 1;
+                cfg.colour_norm.ancuti.pyramid_levels = args[i].parse().unwrap();
+            }
             "--cpu" => {
                 cfg.force_cpu = true;
             }

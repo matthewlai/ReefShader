@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use reefshader_core::config::{
-    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, BuiltinLut, ColourProfile,
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, BuiltinLut, ColourNormMethod, ColourProfile,
     DetectedColourProfile, FixedColourNorm, OverlayFontWeight,
 };
 use reefshader_core::video::EncoderInfo;
@@ -220,6 +220,107 @@ pub fn show_config_panel(
 
                     ui.add_enabled_ui(config.colour_norm.enabled, |ui| {
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Method");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let prev = config.colour_norm.method;
+                                    egui::ComboBox::from_id_salt("colour_norm_method_combo")
+                                        .selected_text(config.colour_norm.method.label())
+                                        .width(155.0)
+                                        .show_ui(ui, |ui| {
+                                            for &method in ColourNormMethod::ALL {
+                                                ui.selectable_value(
+                                                    &mut config.colour_norm.method,
+                                                    method,
+                                                    method.label(),
+                                                );
+                                            }
+                                        });
+                                    if config.colour_norm.method != prev {
+                                        preview_changed = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+
+                        match config.colour_norm.method {
+                            ColourNormMethod::Ancuti => {
+                                if labeled_slider_tip(
+                                    ui,
+                                    "Compensation",
+                                    "Red/blue channel compensation strength from green (Ancuti 2018 alpha)",
+                                    &mut config.colour_norm.ancuti.compensation,
+                                    0.0..=2.0,
+                                    0.05,
+                                ) {
+                                    preview_changed = true;
+                                }
+                                if labeled_slider_tip(
+                                    ui,
+                                    "Contrast Gamma",
+                                    "Gamma exponent for the first fusion input (global contrast)",
+                                    &mut config.colour_norm.ancuti.gamma_contrast,
+                                    0.8..=3.0,
+                                    0.05,
+                                ) {
+                                    preview_changed = true;
+                                }
+                                if labeled_slider_tip(
+                                    ui,
+                                    "Sharpen Strength",
+                                    "Unsharp-mask detail strength for the second fusion input",
+                                    &mut config.colour_norm.ancuti.sharpen_strength,
+                                    0.0..=2.5,
+                                    0.05,
+                                ) {
+                                    preview_changed = true;
+                                }
+                                if labeled_slider_tip(
+                                    ui,
+                                    "Max WB Gain",
+                                    "Maximum Gray-World white-balance channel gain",
+                                    &mut config.colour_norm.max_gain,
+                                    1.0..=10.0,
+                                    0.1,
+                                ) {
+                                    preview_changed = true;
+                                }
+                                if labeled_slider(
+                                    ui,
+                                    "Temporal Smoothing",
+                                    &mut config.colour_norm.temporal_smoothing,
+                                    0.0..=0.999,
+                                    0.001,
+                                ) {
+                                    preview_changed = true;
+                                }
+                                egui::CollapsingHeader::new(RichText::new("Advanced").small())
+                                    .id_salt("ancuti_advanced")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pyramid Levels");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(
+                                                        &mut config
+                                                            .colour_norm
+                                                            .ancuti
+                                                            .pyramid_levels,
+                                                    )
+                                                    .range(1..=8),
+                                                )
+                                                .changed()
+                                            {
+                                                preview_changed = true;
+                                            }
+                                        });
+                                    });
+                            }
+                            ColourNormMethod::Udcp => {
                         let is_fixed = config.colour_norm.fixed.is_some();
 
                         if labeled_slider_tip(
@@ -422,6 +523,8 @@ pub fn show_config_panel(
                                     });
                                 });
                             });
+                            }
+                        }
                     });
                 });
 

@@ -180,7 +180,7 @@ impl Default for GammaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            gamma: 1.03,
+            gamma: 1.0,
         }
     }
 }
@@ -229,9 +229,68 @@ fn default_max_channel_ratio() -> f32 {
     1.70
 }
 
+/// Colour normalisation algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ColourNormMethod {
+    /// Ancuti et al. (2018) red/blue channel compensation + Gray-World WB + multi-scale fusion.
+    #[default]
+    Ancuti,
+    /// Linear-light UDCP backscatter dehaze + multiplicative white balance + luminance exposure.
+    Udcp,
+}
+
+impl ColourNormMethod {
+    pub const ALL: &'static [Self] = &[Self::Ancuti, Self::Udcp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udcp => "UDCP (Linear)",
+            Self::Ancuti => "Ancuti (2018 Fusion)",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "udcp" | "dcp" | "linear" => Ok(Self::Udcp),
+            "ancuti" | "fusion" => Ok(Self::Ancuti),
+            other => Err(format!(
+                "Unknown colour method '{other}'. Supported: udcp, ancuti"
+            )),
+        }
+    }
+}
+
+/// Parameters for Ancuti et al. (2018) *Color Balance and Fusion for Underwater Image Enhancement*.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AncutiConfig {
+    /// Red/blue channel compensation factor `alpha` (paper default: `1.0`).
+    pub compensation: f32,
+    /// Gamma exponent for the first fusion input (global contrast; default `1.8`).
+    pub gamma_contrast: f32,
+    /// Unsharp-mask sharpening weight for the second fusion input (local detail; default `1.0`).
+    pub sharpen_strength: f32,
+    /// Number of multi-scale pyramid levels (`2..=6`; default `5`).
+    pub pyramid_levels: u32,
+}
+
+impl Default for AncutiConfig {
+    fn default() -> Self {
+        Self {
+            compensation: 0.60,
+            gamma_contrast: 1.65,
+            sharpen_strength: 0.85,
+            pyramid_levels: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColourNormConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub method: ColourNormMethod,
+    #[serde(default)]
+    pub ancuti: AncutiConfig,
     pub max_gain: f32,
     /// EMA smoothing factor in [0.0, 1.0): 0.0 = no smoothing, 0.95 = strong smoothing.
     pub temporal_smoothing: f32,
@@ -268,6 +327,8 @@ impl Default for ColourNormConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            method: ColourNormMethod::default(),
+            ancuti: AncutiConfig::default(),
             max_gain: 3.0,
             temporal_smoothing: 0.95,
             downsample_win: 4,
@@ -473,7 +534,8 @@ mod tests {
         assert!((cfg.colour_norm.highlight_rolloff - 0.78).abs() < 1e-6);
         assert!((cfg.colour_norm.max_channel_ratio - 1.70).abs() < 1e-6);
         assert!((cfg.colour_norm.quantile_high - 0.982).abs() < 1e-6);
-        assert!((cfg.gamma.gamma - 1.03).abs() < 1e-6);
+        assert_eq!(cfg.colour_norm.method, ColourNormMethod::Ancuti);
+        assert!((cfg.gamma.gamma - 1.0).abs() < 1e-6);
         assert!((cfg.gyroflow.smoothness - 0.7).abs() < 1e-6);
         assert_eq!(cfg.encode.bitrate_mbps, 20);
         assert!(cfg.encode.codec.is_none());
