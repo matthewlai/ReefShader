@@ -269,21 +269,7 @@ impl ReefShaderApp {
         Duration::from_secs_f64(1.0 / fps)
     }
 
-    fn remove_checked_files(&mut self) {
-        let prev_active_idx = self.active_index;
-        let prev_active_path = prev_active_idx
-            .and_then(|idx| self.files.get(idx))
-            .map(|f| f.path.clone());
-
-        self.files.retain(|f| !f.export_enabled);
-
-        if let Some(active_path) = prev_active_path {
-            if let Some(new_idx) = self.files.iter().position(|f| f.path == active_path) {
-                self.active_index = Some(new_idx);
-                return;
-            }
-        }
-
+    fn reset_or_select_after_removal(&mut self, fallback_idx: usize) {
         self.stop_playback();
         if self.files.is_empty() {
             self.active_index = None;
@@ -299,9 +285,38 @@ impl ReefShaderApp {
             self.current_frame_index = 0;
             self.worker.send(WorkerCommand::UnloadVideo);
         } else {
-            let next_idx = prev_active_idx.unwrap_or(0).min(self.files.len() - 1);
+            let next_idx = fallback_idx.min(self.files.len() - 1);
             self.select_preview_index(next_idx);
         }
+    }
+
+    fn remove_active_file(&mut self) {
+        let Some(idx) = self.active_index else {
+            return;
+        };
+        if idx >= self.files.len() {
+            return;
+        }
+        self.files.remove(idx);
+        self.reset_or_select_after_removal(idx);
+    }
+
+    fn remove_checked_files(&mut self) {
+        let prev_active_idx = self.active_index;
+        let prev_active_path = prev_active_idx
+            .and_then(|idx| self.files.get(idx))
+            .map(|f| f.path.clone());
+
+        self.files.retain(|f| !f.export_enabled);
+
+        if let Some(active_path) = prev_active_path {
+            if let Some(new_idx) = self.files.iter().position(|f| f.path == active_path) {
+                self.active_index = Some(new_idx);
+                return;
+            }
+        }
+
+        self.reset_or_select_after_removal(prev_active_idx.unwrap_or(0));
     }
 
     fn select_preview_index(&mut self, idx: usize) {
@@ -785,6 +800,9 @@ impl eframe::App for ReefShaderApp {
         // Apply actions from panels
         if !file_actions.add_paths.is_empty() {
             self.add_paths(file_actions.add_paths);
+        }
+        if file_actions.remove_active {
+            self.remove_active_file();
         }
         if file_actions.remove_checked {
             self.remove_checked_files();

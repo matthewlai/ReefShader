@@ -9,20 +9,12 @@ use crate::state::{
     common_path_prefix, display_relative_name, format_duration,
 };
 
+#[derive(Default)]
 pub struct FilePanelActions {
     pub add_paths: Vec<PathBuf>,
+    pub remove_active: bool,
     pub remove_checked: bool,
     pub select_preview_index: Option<usize>,
-}
-
-impl Default for FilePanelActions {
-    fn default() -> Self {
-        Self {
-            add_paths: Vec::new(),
-            remove_checked: false,
-            select_preview_index: None,
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -116,10 +108,20 @@ pub fn show_file_panel(
                     actions.add_paths.extend(collect_videos_in_dir(&dir));
                 }
             }
+        });
+        ui.horizontal(|ui| {
+            let has_active = active_index.is_some_and(|idx| idx < files.len());
+            if ui
+                .add_enabled(has_active, egui::Button::new("Remove"))
+                .on_hover_text("Remove the currently highlighted video from the list")
+                .clicked()
+            {
+                actions.remove_active = true;
+            }
             let any_checked = files.iter().any(|f| f.export_enabled);
             if ui
-                .add_enabled(any_checked, egui::Button::new("Remove"))
-                .on_hover_text("Remove all checked files from the list")
+                .add_enabled(any_checked, egui::Button::new("Remove Selected"))
+                .on_hover_text("Remove all checked videos from the list")
                 .clicked()
             {
                 actions.remove_checked = true;
