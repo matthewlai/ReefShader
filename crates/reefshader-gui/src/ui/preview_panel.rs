@@ -91,9 +91,9 @@ pub fn show_preview_panel(
                 if ui
                     .add_enabled(has_video, egui::Button::new("Snapshot…"))
                     .on_hover_text(if side_by_side_export {
-                        "Save full-resolution side-by-side PNG snapshot of current frame"
+                        "Save full-resolution side-by-side JPEG snapshot of current frame"
                     } else {
-                        "Save full-resolution processed PNG snapshot of current frame"
+                        "Save full-resolution processed JPEG snapshot of current frame"
                     })
                     .clicked()
                 {
@@ -103,11 +103,11 @@ pub fn show_preview_panel(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "snapshot".to_string());
                     let suffix = if side_by_side_export { "_sbs" } else { "" };
-                    let default_name = format!("{stem}_frame_{current_frame_index:05}{suffix}.png");
+                    let default_name = format!("{stem}_frame_{current_frame_index:05}{suffix}.jpg");
                     if let Some(save_path) = rfd::FileDialog::new()
                         .set_title("Save Full-Resolution Snapshot")
                         .set_file_name(default_name)
-                        .add_filter("PNG Image", &["png"])
+                        .add_filter("JPEG Image", &["jpg", "jpeg"])
                         .save_file()
                     {
                         actions.save_snapshot = Some(save_path);
@@ -372,7 +372,7 @@ pub fn show_preview_panel(
             );
             let frame_text = format!("Frame {current_frame_index}/{total_frames}");
 
-            let slider_width = (ui.available_width() - 250.0).max(80.0);
+            let slider_width = (ui.available_width() - 280.0).max(80.0);
             ui.spacing_mut().slider_width = slider_width;
             let resp = ui.add(
                 egui::Slider::new(&mut slider_time, 0.0..=duration_secs)

@@ -169,7 +169,7 @@ pub fn show_file_panel(
             ui.label(RichText::new("Clip").small().weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_sized(
-                    egui::Vec2::new(34.0, 14.0),
+                    egui::Vec2::new(34.0, 16.0),
                     egui::Label::new(RichText::new("Dive").small().weak()),
                 );
             });

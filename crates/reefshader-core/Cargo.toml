@@ -16,6 +16,7 @@ bytemuck.workspace = true
 epaint_default_fonts.workspace = true
 ffmpeg-next = { workspace = true, optional = true }
 gyroflow-core.workspace = true
+image.workspace = true
 log.workspace = true
 png.workspace = true
 pollster.workspace = true

@@ -96,6 +96,16 @@ fn rgba16_to_rgba8(src: &[u16]) -> Vec<u8> {
     out
 }
 
+fn rgba16_to_rgb8(src: &[u16]) -> Vec<u8> {
+    let mut out = vec![0u8; (src.len() / 4) * 3];
+    for (dst, px) in out.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+        dst[0] = (px[0] >> 8) as u8;
+        dst[1] = (px[1] >> 8) as u8;
+        dst[2] = (px[2] >> 8) as u8;
+    }
+    out
+}
+
 #[cfg(all(feature = "ffmpeg", target_os = "macos"))]
 fn try_attach_videotoolbox(dec_ctx: &mut ffmpeg_next::codec::context::Context) -> bool {
     use std::ptr;
@@ -597,9 +607,9 @@ impl PreviewSession {
 
 /// Decodes the frame at `target_time_secs` from `input` at full output resolution (applying
 /// Gyroflow stabilization, colour correction, gamma, and optional side-by-side layout according
-/// to `config`) and writes it as a PNG file to `output_path`.
+/// to `config`) and writes it as a 90% quality JPEG file to `output_path`.
 #[cfg(feature = "ffmpeg")]
-pub fn export_snapshot_png(
+pub fn export_snapshot_jpeg(
     input: &Path,
     target_time_secs: f64,
     output_path: &Path,
@@ -808,22 +818,17 @@ pub fn export_snapshot_png(
         renderer.composite_rgba16(&mut out_rgba_buf, out_w, out_h, frame_time_secs)?;
     }
 
-    let rgba8 = rgba16_to_rgba8(&out_rgba_buf);
+    let rgb8 = rgba16_to_rgb8(&out_rgba_buf);
 
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let file = File::create(output_path)?;
     let writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, out_w, out_h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| ReefShaderError::Message(format!("Failed to write PNG header: {e}")))?;
-    png_writer
-        .write_image_data(&rgba8)
-        .map_err(|e| ReefShaderError::Message(format!("Failed to write PNG image data: {e}")))?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, 90);
+    encoder
+        .encode(&rgb8, out_w, out_h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| ReefShaderError::Message(format!("Failed to write JPEG snapshot: {e}")))?;
 
     Ok((out_w, out_h))
 }
@@ -889,15 +894,16 @@ mod tests {
         assert!(analyzed.luma_min.is_finite() && analyzed.luma_max.is_finite());
         assert!(analyzed.luma_max > analyzed.luma_min);
 
-        // Full-resolution PNG snapshot export (side-by-side).
-        let snap_path = std::env::temp_dir().join("reefshader_test_snapshot.png");
+        // Full-resolution JPEG snapshot export (side-by-side).
+        let snap_path = std::env::temp_dir().join("reefshader_test_snapshot.jpg");
         let _ = std::fs::remove_file(&snap_path);
         cfg.output.side_by_side = true;
         let (sw, sh) =
-            export_snapshot_png(&path, 1.0, &snap_path, &cfg, &mut pipeline).unwrap();
+            export_snapshot_jpeg(&path, 1.0, &snap_path, &cfg, &mut pipeline).unwrap();
         assert_eq!((sw, sh), (640, 480));
-        let meta = std::fs::metadata(&snap_path).unwrap();
-        assert!(meta.len() > 1024);
+        let bytes = std::fs::read(&snap_path).unwrap();
+        assert!(bytes.len() > 1024);
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
         let _ = std::fs::remove_file(&snap_path);
     }
 }

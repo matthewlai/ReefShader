@@ -9,7 +9,7 @@ use reefshader_core::colour::{ColourBackend, ColourPipeline};
 use reefshader_core::config::{DiveOverlayConfig, FixedColourNorm, ProcessingConfig};
 use reefshader_core::error::ReefShaderError;
 use reefshader_core::overlay::{DiveLog, check_dive_match_with_log};
-use reefshader_core::preview::{PreviewFrame, PreviewSession, export_snapshot_png};
+use reefshader_core::preview::{PreviewFrame, PreviewSession, export_snapshot_jpeg};
 use reefshader_core::video::{
     ProcessSummary, TranscodeProgress, VideoMetadata, probe_creation_time,
 };
@@ -523,7 +523,7 @@ fn handle_command(
             config,
         } => match ensure_pipeline(pipeline_slot, config.force_cpu) {
             Ok(pipeline) => {
-                match export_snapshot_png(&path, time_secs, &output_path, &config, pipeline) {
+                match export_snapshot_jpeg(&path, time_secs, &output_path, &config, pipeline) {
                     Ok((width, height)) => send_event(
                         evt_tx,
                         ctx,

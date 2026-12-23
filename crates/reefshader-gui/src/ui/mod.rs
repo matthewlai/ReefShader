@@ -75,6 +75,12 @@ pub struct ReefShaderApp {
 
 impl ReefShaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.all_styles_mut(|style| {
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+        });
+
         let persisted: PersistedState = cc
             .storage
             .and_then(|s| s.get_string(STORAGE_KEY))

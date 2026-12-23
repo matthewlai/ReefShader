@@ -2542,6 +2542,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4324,6 +4326,7 @@ dependencies = [
  "epaint_default_fonts",
  "ffmpeg-next",
  "gyroflow-core",
+ "image",
  "log",
  "png",
  "pollster",
