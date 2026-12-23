@@ -1,15 +1,17 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{ColourNormConfig, FixedColourNorm, ProcessingConfig};
+use crate::config::{
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, DetectedColourProfile,
+    FixedColourNorm, LutSource, ProcessingConfig,
+};
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
 use crate::lut::Lut3D;
 
 const HIST_BINS: usize = 4096;
-const HIST_LEN: usize = 3 * HIST_BINS;
+const HIST_LEN: usize = 4 * HIST_BINS;
 
 // ITU-R BT.709-6 continuous transfer function constants (matching colour_correct.wgsl).
 const REC709_ALPHA: f32 = 1.0992968;
@@ -36,6 +38,55 @@ pub fn linear_to_rec709(v: f32) -> f32 {
     }
 }
 
+/// Smooth C1 rational filmic highlight roll-off in linear light with gentle highlight
+/// desaturation (AgX-style) so bright torches, sand, and bubbles roll off to clean white
+/// instead of salmon/cyan clipped hues.
+#[inline]
+pub fn soft_shoulder_rgb(rgb: [f32; 3], knee: f32) -> [f32; 3] {
+    let k = knee.clamp(0.05, 1.0);
+    let r = rgb[0].max(0.0);
+    let g = rgb[1].max(0.0);
+    let b = rgb[2].max(0.0);
+    if k >= 0.9999 {
+        return [r.min(1.0), g.min(1.0), b.min(1.0)];
+    }
+
+    let max_c = r.max(g).max(b);
+    let headroom = 1.0 - k;
+    let desat = if max_c > k {
+        let over = max_c - k;
+        0.45 * (over / (over + headroom))
+    } else {
+        0.0
+    };
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let mixed = [
+        r + (luma - r) * desat,
+        g + (luma - g) * desat,
+        b + (luma - b) * desat,
+    ];
+
+    [
+        soft_shoulder(mixed[0], k),
+        soft_shoulder(mixed[1], k),
+        soft_shoulder(mixed[2], k),
+    ]
+}
+
+/// Smooth C1 rational filmic highlight roll-off for a single linear channel.
+#[inline]
+pub fn soft_shoulder(v: f32, knee: f32) -> f32 {
+    let x = v.max(0.0);
+    let k = knee.clamp(0.05, 1.0);
+    if k >= 0.9999 || x <= k {
+        x.min(1.0)
+    } else {
+        let over = x - k;
+        let headroom = 1.0 - k;
+        k + headroom * (over / (over + headroom))
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ShaderParams {
@@ -48,22 +99,34 @@ struct ShaderParams {
     gamma_enabled: u32,
     side_by_side: u32,
     gamma: f32,
-    blackpoint_lin: f32,
+    _pad0: u32,
     lut_enabled: u32,
     lut_size: u32,
-    mins_lin: [f32; 4],
+    dehaze_enabled: u32,
+    dehaze_w: u32,
+    dehaze_h: u32,
+    highlight_rolloff: f32,
+    _pad1: u32,
+    luma_min_lin: f32,
+    exposure_gain: f32,
+    shadow_noise_floor: f32,
     gains_lin: [f32; 4],
     lut_domain_min: [f32; 4],
     lut_domain_max: [f32; 4],
+    veiling_light: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
 pub struct ColourState {
     prev_mins: Option<[f32; 3]>,
     prev_maxs: Option<[f32; 3]>,
+    prev_wb: Option<[f32; 3]>,
+    prev_luma_bounds: Option<[f32; 2]>,
     last_mins: [f32; 3],
     last_maxs: [f32; 3],
     last_gains: [f32; 3],
+    last_colour_params: FixedColourNorm,
+    last_exposure_gain: f32,
 }
 
 impl Default for ColourState {
@@ -71,9 +134,13 @@ impl Default for ColourState {
         Self {
             prev_mins: None,
             prev_maxs: None,
+            prev_wb: None,
+            prev_luma_bounds: None,
             last_mins: [0.0; 3],
             last_maxs: [1.0; 3],
             last_gains: [1.0; 3],
+            last_colour_params: FixedColourNorm::default(),
+            last_exposure_gain: 1.0,
         }
     }
 }
@@ -82,6 +149,8 @@ impl ColourState {
     pub fn reset(&mut self) {
         self.prev_mins = None;
         self.prev_maxs = None;
+        self.prev_wb = None;
+        self.prev_luma_bounds = None;
     }
 
     pub fn last_mins(&self) -> [f32; 3] {
@@ -94,6 +163,14 @@ impl ColourState {
 
     pub fn last_gains(&self) -> [f32; 3] {
         self.last_gains
+    }
+
+    pub fn last_colour_params(&self) -> FixedColourNorm {
+        self.last_colour_params
+    }
+
+    pub fn last_exposure_gain(&self) -> f32 {
+        self.last_exposure_gain
     }
 }
 
@@ -115,7 +192,8 @@ impl ColourBackend {
 pub struct ColourPipeline {
     backend: PipelineBackend,
     state: ColourState,
-    lut_cache: Option<(PathBuf, Lut3D)>,
+    lut_cache: Option<(LutSource, Lut3D)>,
+    detected_colour_profile: Option<DetectedColourProfile>,
 }
 
 enum PipelineBackend {
@@ -131,6 +209,7 @@ impl ColourPipeline {
                 backend: PipelineBackend::Cpu,
                 state: ColourState::default(),
                 lut_cache: None,
+                detected_colour_profile: None,
             });
         }
 
@@ -145,7 +224,12 @@ impl ColourPipeline {
             backend: PipelineBackend::Gpu(engine),
             state: ColourState::default(),
             lut_cache: None,
+            detected_colour_profile: None,
         })
+    }
+
+    pub fn set_detected_colour_profile(&mut self, profile: Option<DetectedColourProfile>) {
+        self.detected_colour_profile = profile;
     }
 
     pub fn backend(&self) -> ColourBackend {
@@ -169,6 +253,14 @@ impl ColourPipeline {
 
     pub fn last_gains(&self) -> [f32; 3] {
         self.state.last_gains()
+    }
+
+    pub fn last_colour_params(&self) -> FixedColourNorm {
+        self.state.last_colour_params()
+    }
+
+    pub fn last_exposure_gain(&self) -> f32 {
+        self.state.last_exposure_gain()
     }
 
     /// Processes a tightly-packed `RGBA64LE` frame (`width * height * 4` `u16`s) in place.
@@ -195,24 +287,22 @@ impl ColourPipeline {
             )));
         }
 
-        let active_lut: Option<(&PathBuf, &Lut3D)> = if config.lut.enabled {
-            let path = config.lut.path.as_ref().ok_or_else(|| {
-                ReefShaderError::Message(
-                    "Input LUT is enabled, but no .cube LUT file was selected".to_string(),
-                )
-            })?;
-            let needs_load = self
-                .lut_cache
-                .as_ref()
-                .is_none_or(|(cached_path, _)| cached_path != path);
-            if needs_load {
-                let lut = Lut3D::load_cube(path)?;
-                self.lut_cache = Some((path.clone(), lut));
-            }
-            self.lut_cache.as_ref().map(|(p, l)| (p, l))
-        } else {
-            None
-        };
+        let active_lut: Option<(&LutSource, &Lut3D)> =
+            match config.lut.resolve(self.detected_colour_profile) {
+                Ok(Some(source)) => {
+                    let needs_load = self
+                        .lut_cache
+                        .as_ref()
+                        .is_none_or(|(cached_src, _)| cached_src != &source);
+                    if needs_load {
+                        let lut = Lut3D::load_source(&source)?;
+                        self.lut_cache = Some((source, lut));
+                    }
+                    self.lut_cache.as_ref().map(|(s, l)| (s, l))
+                }
+                Ok(None) => None,
+                Err(msg) => return Err(ReefShaderError::Message(msg)),
+            };
 
         match &mut self.backend {
             PipelineBackend::Gpu(engine) => {
@@ -254,25 +344,68 @@ fn quantile_from_hist(hist: &[u32], total: u32, q: f32) -> Result<f32> {
     )))
 }
 
-fn compute_mins_and_gains(
+/// Compute the trimmed mean in linear light from a Rec.709-binned histogram,
+/// ignoring the bottom `trim_low` fraction (dark noise) and top `trim_high` fraction (torches/sun).
+fn trimmed_linear_mean_from_hist(hist: &[u32], total: u32, trim_low: f32, trim_high: f32) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let lo_idx = ((total as f64) * f64::from(trim_low)).floor() as u32;
+    let hi_idx = ((total as f64) * f64::from(trim_high)).ceil() as u32;
+    let inv_max = 1.0 / (HIST_BINS - 1) as f32;
+
+    let mut cum = 0u32;
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for (bin, &c) in hist.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let next = cum.saturating_add(c);
+        let overlap_lo = cum.max(lo_idx);
+        let overlap_hi = next.min(hi_idx);
+        if overlap_hi > overlap_lo {
+            let take = (overlap_hi - overlap_lo) as u64;
+            let val_709 = bin as f32 * inv_max;
+            let val_lin = rec709_to_linear(val_709);
+            sum += f64::from(val_lin) * (take as f64);
+            count += take;
+        }
+        cum = next;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
+struct AutoColourParams {
+    /// Per-channel Rec.709 quantiles (for diagnostics).
+    mins_709: [f32; 3],
+    maxs_709: [f32; 3],
+    /// Pure multiplicative white-balance gains `[wb_r, wb_g=1.0, wb_b]`.
+    wb_gains: [f32; 3],
+    /// Shared luminance black-floor in linear light.
+    luma_min_lin: f32,
+    /// Shared luminance exposure gain in linear light.
+    exposure_gain: f32,
+    /// Effective total linear gain per channel (`wb_gains[c] * exposure_gain`) for diagnostics.
+    display_gains: [f32; 3],
+    /// Equivalent fixed 3-stage parameters (`wb_r`, `wb_b`, post-WB `luma_min`/`luma_max` in Rec.709).
+    fixed_params: FixedColourNorm,
+}
+
+fn compute_auto_colour_params(
     hist: &[u32; HIST_LEN],
     total_samples: u32,
     cfg: &ColourNormConfig,
     state: &mut ColourState,
-) -> Result<([f32; 3], [f32; 3], [f32; 3])> {
+) -> Result<AutoColourParams> {
     if !cfg.temporal_smoothing.is_finite() || !(0.0..1.0).contains(&cfg.temporal_smoothing) {
         return Err(ReefShaderError::Message(format!(
             "temporal_smoothing must be in [0.0, 1.0), got {}",
             cfg.temporal_smoothing
-        )));
-    }
-    if !cfg.blackpoint.is_finite()
-        || !cfg.whitepoint.is_finite()
-        || cfg.whitepoint <= cfg.blackpoint
-    {
-        return Err(ReefShaderError::Message(format!(
-            "whitepoint ({}) must be greater than blackpoint ({})",
-            cfg.whitepoint, cfg.blackpoint
         )));
     }
     if !cfg.max_gain.is_finite() || cfg.max_gain <= 0.0 {
@@ -284,73 +417,151 @@ fn compute_mins_and_gains(
 
     let mut curr_mins = [0.0f32; 3];
     let mut curr_maxs = [1.0f32; 3];
-
+    let mut means_lin = [0.0f32; 3];
     for c in 0..3 {
-        let channel_hist = &hist[c * HIST_BINS..(c + 1) * HIST_BINS];
-        curr_mins[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_low)?;
-        curr_maxs[c] = quantile_from_hist(channel_hist, total_samples, cfg.quantile_high)?;
+        let ch_hist = &hist[c * HIST_BINS..(c + 1) * HIST_BINS];
+        curr_mins[c] = quantile_from_hist(ch_hist, total_samples, cfg.quantile_low)?;
+        curr_maxs[c] = quantile_from_hist(ch_hist, total_samples, cfg.quantile_high)?;
+        means_lin[c] = trimmed_linear_mean_from_hist(ch_hist, total_samples, 0.05, 0.98);
     }
+
+    let luma_hist = &hist[3 * HIST_BINS..4 * HIST_BINS];
+    let mut luma_min_709 = quantile_from_hist(luma_hist, total_samples, cfg.quantile_low)?;
+    let mut luma_max_709 = quantile_from_hist(luma_hist, total_samples, cfg.quantile_high)?;
+
+    // Stage 2: Pure multiplicative white balance normalized to Green (wb_g = 1.0).
+    // Blend Gray-World (trimmed linear means, 5th..98th pct) with White-Patch (quantile_high)
+    // via geometric mean so large blue-water backgrounds don't pull WB too pink/lavender,
+    // while small red torch hotspots don't starve the surrounding reef of red recovery.
+    let max_r_ratio = cfg.auto_wb_r_max();
+    let g_mean = means_lin[1].max(1e-4);
+    let r_mean = means_lin[0].max(1e-4);
+    let b_mean = means_lin[2].max(1e-4);
+    let g_hi = rec709_to_linear(curr_maxs[1]).max(1e-4);
+    let r_hi = rec709_to_linear(curr_maxs[0]).max(1e-4);
+    let gw_r = (g_mean / r_mean).clamp(AUTO_WB_R_MIN, max_r_ratio);
+    let wp_r = (g_hi / r_hi).clamp(AUTO_WB_R_MIN, max_r_ratio);
+    // Weight White-Patch (65%) higher than Gray-World (35%) so large blue-water
+    // backgrounds don't push water/surface highlights past G into lavender/pink.
+    let raw_wb_r = (gw_r.powf(0.35) * wp_r.powf(0.65)).clamp(AUTO_WB_R_MIN, max_r_ratio);
+    // Gentle blue balance ([0.88, 1.08]) keeps R < G < B in open ocean water (clean blue, not lavender).
+    let raw_wb_b = (g_mean / b_mean).clamp(AUTO_WB_B_MIN, AUTO_WB_B_MAX);
+    let mut wb_gains = [raw_wb_r, 1.0, raw_wb_b];
 
     let smoothing = cfg.temporal_smoothing;
     let alpha = 1.0 - smoothing;
-    if let (Some(prev_mins), Some(prev_maxs)) = (state.prev_mins, state.prev_maxs) {
+    if let (Some(pm), Some(px)) = (state.prev_mins, state.prev_maxs) {
         for c in 0..3 {
-            curr_mins[c] = curr_mins[c] * alpha + prev_mins[c] * smoothing;
-            curr_maxs[c] = curr_maxs[c] * alpha + prev_maxs[c] * smoothing;
+            curr_mins[c] = curr_mins[c] * alpha + pm[c] * smoothing;
+            curr_maxs[c] = curr_maxs[c] * alpha + px[c] * smoothing;
         }
+    }
+    if let Some(prev_wb) = state.prev_wb {
+        for c in 0..3 {
+            wb_gains[c] = wb_gains[c] * alpha + prev_wb[c] * smoothing;
+        }
+    }
+    if let Some([pl_min, pl_max]) = state.prev_luma_bounds {
+        luma_min_709 = luma_min_709 * alpha + pl_min * smoothing;
+        luma_max_709 = luma_max_709 * alpha + pl_max * smoothing;
     }
     state.prev_mins = Some(curr_mins);
     state.prev_maxs = Some(curr_maxs);
+    state.prev_wb = Some(wb_gains);
+    state.prev_luma_bounds = Some([luma_min_709, luma_max_709]);
 
-    let black_lin = rec709_to_linear(cfg.blackpoint);
-    let white_lin = rec709_to_linear(cfg.whitepoint);
-    let span_lin = white_lin - black_lin;
-    let mut gains = [1.0f32; 3];
-    for c in 0..3 {
-        let min_lin = rec709_to_linear(curr_mins[c]);
-        let max_lin = rec709_to_linear(curr_maxs[c]);
-        let range_lin = (max_lin - min_lin).max(1e-6);
-        gains[c] = (span_lin / range_lin).min(cfg.max_gain);
-    }
+    // Stage 3: Shared luminance exposure & black-floor (preserves neutral shadows & hues).
+    let luma_min_lin = rec709_to_linear(luma_min_709);
+    let luma_max_lin = rec709_to_linear(luma_max_709);
+    // Estimate the actual luminance lift from Stage 2's WB using the scene's linear channel means.
+    let luma_before = 0.2126 * means_lin[0] + 0.7152 * means_lin[1] + 0.0722 * means_lin[2];
+    let luma_after = 0.2126 * (means_lin[0] * wb_gains[0])
+        + 0.7152 * (means_lin[1] * wb_gains[1])
+        + 0.0722 * (means_lin[2] * wb_gains[2]);
+    let wb_luma_scale = (luma_after / luma_before.max(1e-5)).clamp(0.8, 1.5);
+    let floor = cfg.shadow_noise_floor.max(0.0);
+    let w_min = if floor > 0.0 {
+        luma_min_lin / (luma_min_lin + floor)
+    } else {
+        1.0
+    };
+    let w_max = if floor > 0.0 {
+        luma_max_lin / (luma_max_lin + floor)
+    } else {
+        1.0
+    };
+    let adj_luma_min = luma_min_lin * (1.0 + w_min * (wb_luma_scale - 1.0));
+    let adj_luma_max = luma_max_lin * (1.0 + w_max * (wb_luma_scale - 1.0));
+    let exposure_gain = (1.0 / (adj_luma_max - adj_luma_min).max(1e-5)).clamp(0.5, cfg.max_gain);
 
-    Ok((curr_mins, curr_maxs, gains))
+    let display_gains = [
+        wb_gains[0] * exposure_gain,
+        wb_gains[1] * exposure_gain,
+        wb_gains[2] * exposure_gain,
+    ];
+
+    let fixed_params = FixedColourNorm {
+        wb_r: wb_gains[0],
+        wb_b: wb_gains[2],
+        luma_min: linear_to_rec709(adj_luma_min),
+        luma_max: linear_to_rec709(adj_luma_max).max(linear_to_rec709(adj_luma_min) + 1e-4),
+    };
+
+    Ok(AutoColourParams {
+        mins_709: curr_mins,
+        maxs_709: curr_maxs,
+        wb_gains,
+        luma_min_lin: adj_luma_min,
+        exposure_gain,
+        display_gains,
+        fixed_params,
+    })
 }
 
-fn compute_fixed_mins_and_gains(
+fn compute_fixed_colour_params(
     fixed: FixedColourNorm,
     cfg: &ColourNormConfig,
-) -> Result<([f32; 3], [f32; 3], [f32; 3])> {
-    if !cfg.blackpoint.is_finite()
-        || !cfg.whitepoint.is_finite()
-        || cfg.whitepoint <= cfg.blackpoint
-    {
+) -> Result<([f32; 3], f32, f32, [f32; 3])> {
+    if !cfg.max_gain.is_finite() || cfg.max_gain <= 0.0 {
         return Err(ReefShaderError::Message(format!(
-            "whitepoint ({}) must be greater than blackpoint ({})",
-            cfg.whitepoint, cfg.blackpoint
+            "max_gain must be positive and finite, got {}",
+            cfg.max_gain
         )));
     }
-    let black_lin = rec709_to_linear(cfg.blackpoint);
-    let white_lin = rec709_to_linear(cfg.whitepoint);
-    let span_lin = white_lin - black_lin;
-    let mut gains = [1.0f32; 3];
-    for c in 0..3 {
-        if !fixed.mins[c].is_finite() || !fixed.maxs[c].is_finite() {
-            return Err(ReefShaderError::Message(format!(
-                "fixed colour_norm channel {c} bounds must be finite (got {}..{})",
-                fixed.mins[c], fixed.maxs[c]
-            )));
-        }
-        if fixed.maxs[c] <= fixed.mins[c] {
-            return Err(ReefShaderError::Message(format!(
-                "fixed colour_norm channel {c} max ({}) must be greater than min ({})",
-                fixed.maxs[c], fixed.mins[c]
-            )));
-        }
-        let min_lin = rec709_to_linear(fixed.mins[c]);
-        let max_lin = rec709_to_linear(fixed.maxs[c]);
-        gains[c] = span_lin / (max_lin - min_lin).max(1e-6);
+    if !fixed.wb_r.is_finite() || fixed.wb_r <= 0.0 {
+        return Err(ReefShaderError::Message(format!(
+            "fixed colour_norm wb_r must be positive and finite, got {}",
+            fixed.wb_r
+        )));
     }
-    Ok((fixed.mins, fixed.maxs, gains))
+    if !fixed.wb_b.is_finite() || fixed.wb_b <= 0.0 {
+        return Err(ReefShaderError::Message(format!(
+            "fixed colour_norm wb_b must be positive and finite, got {}",
+            fixed.wb_b
+        )));
+    }
+    if !fixed.luma_min.is_finite() || !fixed.luma_max.is_finite() {
+        return Err(ReefShaderError::Message(format!(
+            "fixed colour_norm luminance bounds must be finite (got {}..{})",
+            fixed.luma_min, fixed.luma_max
+        )));
+    }
+    if fixed.luma_max <= fixed.luma_min {
+        return Err(ReefShaderError::Message(format!(
+            "fixed colour_norm luma_max ({}) must be greater than luma_min ({})",
+            fixed.luma_max, fixed.luma_min
+        )));
+    }
+    let wb_gains = [fixed.wb_r, 1.0, fixed.wb_b];
+    let luma_min_lin = rec709_to_linear(fixed.luma_min);
+    let luma_max_lin = rec709_to_linear(fixed.luma_max);
+    let exposure_gain = (1.0 / (luma_max_lin - luma_min_lin).max(1e-5)).clamp(0.5, cfg.max_gain);
+    let display_gains = [
+        wb_gains[0] * exposure_gain,
+        wb_gains[1] * exposure_gain,
+        wb_gains[2] * exposure_gain,
+    ];
+    Ok((wb_gains, luma_min_lin, exposure_gain, display_gains))
 }
 
 pub fn process_rgba16_cpu(
@@ -364,10 +575,41 @@ pub fn process_rgba16_cpu(
     let w = width as usize;
     let h = height as usize;
     let norm = &config.colour_norm;
+    let inv_65535 = 1.0 / 65535.0;
 
-    let (mins, maxs, gains) = if norm.enabled {
+    // 1. Convert input -> optional LUT -> Rec.709 EOTF (linear light).
+    let mut lin_rgb = vec![[0.0f32; 3]; w * h];
+    for i in 0..(w * h) {
+        let off = i * 4;
+        let mut rgb = [
+            pixels[off] as f32 * inv_65535,
+            pixels[off + 1] as f32 * inv_65535,
+            pixels[off + 2] as f32 * inv_65535,
+        ];
+        if let Some(l) = lut {
+            rgb = l.sample(rgb);
+        }
+        lin_rgb[i] = [
+            rec709_to_linear(rgb[0]),
+            rec709_to_linear(rgb[1]),
+            rec709_to_linear(rgb[2]),
+        ];
+    }
+
+    // 2. Optional linear-light UDCP backscatter dehazing.
+    if norm.dehaze > 1e-4 {
+        crate::dehaze::apply_udcp_dehaze_linear(&mut lin_rgb, w, h, norm.dehaze, 0.30);
+    }
+
+    let (wb_gains, luma_min_lin, exposure_gain) = if norm.enabled {
         if let Some(fixed) = norm.fixed {
-            compute_fixed_mins_and_gains(fixed, norm)?
+            let (wb, l_min, exp_gain, display_gains) = compute_fixed_colour_params(fixed, norm)?;
+            state.last_mins = [fixed.luma_min; 3];
+            state.last_maxs = [fixed.luma_max; 3];
+            state.last_gains = display_gains;
+            state.last_colour_params = fixed;
+            state.last_exposure_gain = exp_gain;
+            (wb, l_min, exp_gain)
         } else {
             if norm.downsample_win == 0 {
                 return Err(ReefShaderError::Message(
@@ -379,7 +621,6 @@ pub fn process_rgba16_cpu(
             let ds_h = h.div_ceil(win);
             let mut hist = [0u32; HIST_LEN];
             let block_area = (win * win) as f32;
-            let inv_65535 = 1.0 / 65535.0;
             let bin_scale = (HIST_BINS - 1) as f32;
 
             for by in 0..ds_h {
@@ -391,50 +632,54 @@ pub fn process_rgba16_cpu(
                         let cy = (base_y + dy).min(h - 1);
                         for dx in 0..win {
                             let cx = (base_x + dx).min(w - 1);
-                            let off = (cy * w + cx) * 4;
-                            let mut rgb = [
-                                pixels[off] as f32 * inv_65535,
-                                pixels[off + 1] as f32 * inv_65535,
-                                pixels[off + 2] as f32 * inv_65535,
-                            ];
-                            if let Some(l) = lut {
-                                rgb = l.sample(rgb);
-                            }
-                            sum[0] += rec709_to_linear(rgb[0]);
-                            sum[1] += rec709_to_linear(rgb[1]);
-                            sum[2] += rec709_to_linear(rgb[2]);
+                            let p = lin_rgb[cy * w + cx];
+                            sum[0] += p[0];
+                            sum[1] += p[1];
+                            sum[2] += p[2];
                         }
                     }
+                    let avg_lin = [
+                        (sum[0] / block_area).clamp(0.0, 1.0),
+                        (sum[1] / block_area).clamp(0.0, 1.0),
+                        (sum[2] / block_area).clamp(0.0, 1.0),
+                    ];
                     for c in 0..3 {
-                        let avg_709 = linear_to_rec709((sum[c] / block_area).clamp(0.0, 1.0));
+                        let avg_709 = linear_to_rec709(avg_lin[c]);
                         let bin = (avg_709 * bin_scale).round() as usize;
                         hist[c * HIST_BINS + bin.min(HIST_BINS - 1)] += 1;
                     }
+                    let luma_lin =
+                        0.2126 * avg_lin[0] + 0.7152 * avg_lin[1] + 0.0722 * avg_lin[2];
+                    let luma_709 = linear_to_rec709(luma_lin);
+                    let bin_l = (luma_709 * bin_scale).round() as usize;
+                    hist[3 * HIST_BINS + bin_l.min(HIST_BINS - 1)] += 1;
                 }
             }
 
-            compute_mins_and_gains(&hist, (ds_w * ds_h) as u32, norm, state)?
+            let auto = compute_auto_colour_params(&hist, (ds_w * ds_h) as u32, norm, state)?;
+            state.last_mins = auto.mins_709;
+            state.last_maxs = auto.maxs_709;
+            state.last_gains = auto.display_gains;
+            state.last_colour_params = auto.fixed_params;
+            state.last_exposure_gain = auto.exposure_gain;
+            (auto.wb_gains, auto.luma_min_lin, auto.exposure_gain)
         }
     } else {
-        ([0.0; 3], [1.0; 3], [1.0; 3])
+        state.last_mins = [0.0; 3];
+        state.last_maxs = [1.0; 3];
+        state.last_gains = [1.0; 3];
+        state.last_colour_params = FixedColourNorm::default();
+        state.last_exposure_gain = 1.0;
+        ([1.0; 3], 0.0, 1.0)
     };
-    state.last_mins = mins;
-    state.last_maxs = maxs;
-    state.last_gains = gains;
 
-    let mins_lin = [
-        rec709_to_linear(mins[0]),
-        rec709_to_linear(mins[1]),
-        rec709_to_linear(mins[2]),
-    ];
-    let blackpoint_lin = rec709_to_linear(norm.blackpoint);
-
-    let inv_65535 = 1.0 / 65535.0;
     let half_w = w / 2;
     let gamma = config.gamma.gamma;
     let gamma_enabled = config.gamma.enabled;
     let norm_enabled = norm.enabled;
     let side_by_side = config.output.side_by_side;
+    let shoulder_knee = norm.highlight_rolloff;
+    let noise_floor = norm.shadow_noise_floor.max(1e-6);
 
     for y in 0..h {
         let row_off = y * w * 4;
@@ -443,21 +688,28 @@ pub fn process_rgba16_cpu(
                 continue;
             }
             let off = row_off + x * 4;
-            let mut rgb = [
-                pixels[off] as f32 * inv_65535,
-                pixels[off + 1] as f32 * inv_65535,
-                pixels[off + 2] as f32 * inv_65535,
-            ];
-            if let Some(l) = lut {
-                rgb = l.sample(rgb);
-            }
-            for c in 0..3 {
-                // Rec.709 EOTF -> linear-light colour norm -> Rec.709 OETF -> optional gamma
-                let mut v = rec709_to_linear(rgb[c]);
-                if norm_enabled {
-                    v = ((v - mins_lin[c]) * gains[c] + blackpoint_lin).clamp(0.0, 1.0);
+            let mut rgb = lin_rgb[y * w + x];
+            if norm_enabled {
+                // Stage 2: Multiplicative White Balance with Wiener SNR noise-floor weight.
+                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                let w_snr = luma / (luma + noise_floor);
+                for c in 0..3 {
+                    let eff_wb = 1.0 + w_snr * (wb_gains[c] - 1.0);
+                    rgb[c] *= eff_wb;
                 }
-                v = linear_to_rec709(v);
+                // Stage 3: Luminance-only Exposure & Black-Floor.
+                let luma_wb = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                if luma_wb > 1e-6 {
+                    let luma_out = ((luma_wb - luma_min_lin) * exposure_gain).max(0.0);
+                    let scale = luma_out / luma_wb;
+                    for c in 0..3 {
+                        rgb[c] *= scale;
+                    }
+                }
+            }
+            rgb = soft_shoulder_rgb(rgb, shoulder_knee);
+            for c in 0..3 {
+                let mut v = linear_to_rec709(rgb[c]);
                 if gamma_enabled {
                     v = v.max(0.0).powf(gamma);
                 }
@@ -487,7 +739,9 @@ struct GpuColourEngine {
     apply_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     lut_buf: wgpu::Buffer,
-    lut_key: Option<PathBuf>,
+    lut_key: Option<LutSource>,
+    t_map_buf: wgpu::Buffer,
+    t_map_cap: usize,
     buffers: Option<GpuBuffers>,
 }
 
@@ -557,6 +811,16 @@ impl GpuColourEngine {
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
@@ -596,6 +860,12 @@ impl GpuColourEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let t_map_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dehaze-tmap-dummy"),
+            size: std::mem::size_of::<f32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Ok(Self {
             ctx,
@@ -604,15 +874,36 @@ impl GpuColourEngine {
             bind_group_layout,
             lut_buf,
             lut_key: None,
+            t_map_buf,
+            t_map_cap: 1,
             buffers: None,
         })
     }
 
-    fn ensure_lut(&mut self, active_lut: Option<(&PathBuf, &Lut3D)>) -> bool {
-        let Some((path, lut)) = active_lut else {
+    fn upload_t_map(&mut self, t_map: &[f32]) -> bool {
+        let mut rebound = false;
+        if t_map.len() > self.t_map_cap {
+            let new_cap = t_map.len().next_power_of_two();
+            self.t_map_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dehaze-tmap"),
+                size: (new_cap * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.t_map_cap = new_cap;
+            rebound = true;
+        }
+        self.ctx
+            .queue
+            .write_buffer(&self.t_map_buf, 0, bytemuck::cast_slice(t_map));
+        rebound
+    }
+
+    fn ensure_lut(&mut self, active_lut: Option<(&LutSource, &Lut3D)>) -> bool {
+        let Some((source, lut)) = active_lut else {
             return false;
         };
-        if self.lut_key.as_ref() == Some(path) {
+        if self.lut_key.as_ref() == Some(source) {
             return false;
         }
         let byte_len = (lut.table.len() * std::mem::size_of::<[f32; 4]>()) as u64;
@@ -626,7 +917,7 @@ impl GpuColourEngine {
             .queue
             .write_buffer(&new_buf, 0, bytemuck::cast_slice(&lut.table));
         self.lut_buf = new_buf;
-        self.lut_key = Some(path.clone());
+        self.lut_key = Some(source.clone());
         true
     }
 
@@ -662,6 +953,10 @@ impl GpuColourEngine {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: self.lut_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.t_map_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -779,7 +1074,7 @@ impl GpuColourEngine {
         width: u32,
         height: u32,
         config: &ProcessingConfig,
-        active_lut: Option<(&PathBuf, &Lut3D)>,
+        active_lut: Option<(&LutSource, &Lut3D)>,
         state: &mut ColourState,
     ) -> Result<()> {
         if config.colour_norm.enabled && config.colour_norm.downsample_win == 0 {
@@ -805,6 +1100,28 @@ impl GpuColourEngine {
             None => (0u32, 2u32, [0.0; 4], [1.0, 1.0, 1.0, 0.0]),
         };
 
+        let (dehaze_enabled, dehaze_w, dehaze_h, veiling_light, t_map_rebound) =
+            if config.colour_norm.dehaze > 1e-4 {
+                let (veiling, dw, dh, t_map) = crate::dehaze::estimate_udcp_from_rgba16(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    active_lut.map(|(_, l)| l),
+                    config.colour_norm.dehaze,
+                    0.30,
+                );
+                let rebound = self.upload_t_map(&t_map);
+                (
+                    1u32,
+                    dw as u32,
+                    dh as u32,
+                    [veiling[0], veiling[1], veiling[2], 0.0],
+                    rebound,
+                )
+            } else {
+                (0u32, 1u32, 1u32, [0.0; 4], false)
+            };
+
         let mut params = ShaderParams {
             width,
             height,
@@ -815,17 +1132,25 @@ impl GpuColourEngine {
             gamma_enabled: u32::from(config.gamma.enabled),
             side_by_side: u32::from(config.output.side_by_side),
             gamma: config.gamma.gamma,
-            blackpoint_lin: rec709_to_linear(config.colour_norm.blackpoint),
+            _pad0: 0,
             lut_enabled,
             lut_size,
-            mins_lin: [0.0; 4],
+            dehaze_enabled,
+            dehaze_w,
+            dehaze_h,
+            highlight_rolloff: config.colour_norm.highlight_rolloff,
+            _pad1: 0,
+            luma_min_lin: 0.0,
+            exposure_gain: 1.0,
+            shadow_noise_floor: config.colour_norm.shadow_noise_floor,
             gains_lin: [1.0; 4],
             lut_domain_min,
             lut_domain_max,
+            veiling_light,
         };
 
         let lut_rebound = self.ensure_lut(active_lut);
-        let _ = self.ensure_buffers(width, height, lut_rebound);
+        let _ = self.ensure_buffers(width, height, lut_rebound || t_map_rebound);
         let bufs = self.buffers.as_ref().unwrap();
 
         self.ctx
@@ -834,17 +1159,16 @@ impl GpuColourEngine {
 
         if config.colour_norm.enabled {
             if let Some(fixed) = config.colour_norm.fixed {
-                let (mins, maxs, gains) = compute_fixed_mins_and_gains(fixed, &config.colour_norm)?;
-                params.mins_lin = [
-                    rec709_to_linear(mins[0]),
-                    rec709_to_linear(mins[1]),
-                    rec709_to_linear(mins[2]),
-                    0.0,
-                ];
-                params.gains_lin = [gains[0], gains[1], gains[2], 1.0];
-                state.last_mins = mins;
-                state.last_maxs = maxs;
-                state.last_gains = gains;
+                let (wb, l_min, exp_gain, display_gains) =
+                    compute_fixed_colour_params(fixed, &config.colour_norm)?;
+                params.gains_lin = [wb[0], wb[1], wb[2], 1.0];
+                params.luma_min_lin = l_min;
+                params.exposure_gain = exp_gain;
+                state.last_mins = [fixed.luma_min; 3];
+                state.last_maxs = [fixed.luma_max; 3];
+                state.last_gains = display_gains;
+                state.last_colour_params = fixed;
+                state.last_exposure_gain = exp_gain;
             } else {
                 self.ctx
                     .queue
@@ -877,27 +1201,27 @@ impl GpuColourEngine {
 
                 let mut hist = [0u32; HIST_LEN];
                 self.read_buffer(&bufs.hist_staging, &mut hist)?;
-                let (mins, maxs, gains) = compute_mins_and_gains(
+                let auto = compute_auto_colour_params(
                     &hist,
                     ds_width * ds_height,
                     &config.colour_norm,
                     state,
                 )?;
-                params.mins_lin = [
-                    rec709_to_linear(mins[0]),
-                    rec709_to_linear(mins[1]),
-                    rec709_to_linear(mins[2]),
-                    0.0,
-                ];
-                params.gains_lin = [gains[0], gains[1], gains[2], 1.0];
-                state.last_mins = mins;
-                state.last_maxs = maxs;
-                state.last_gains = gains;
+                params.gains_lin = [auto.wb_gains[0], auto.wb_gains[1], auto.wb_gains[2], 1.0];
+                params.luma_min_lin = auto.luma_min_lin;
+                params.exposure_gain = auto.exposure_gain;
+                state.last_mins = auto.mins_709;
+                state.last_maxs = auto.maxs_709;
+                state.last_gains = auto.display_gains;
+                state.last_colour_params = auto.fixed_params;
+                state.last_exposure_gain = auto.exposure_gain;
             }
         } else {
             state.last_mins = [0.0; 3];
             state.last_maxs = [1.0; 3];
             state.last_gains = [1.0; 3];
+            state.last_colour_params = FixedColourNorm::default();
+            state.last_exposure_gain = 1.0;
         }
 
         self.ctx
@@ -960,6 +1284,9 @@ mod tests {
         cfg.gamma.enabled = false;
         cfg.output.side_by_side = true;
         cfg.colour_norm.downsample_win = 1;
+        cfg.colour_norm.dehaze = 0.0;
+        cfg.colour_norm.highlight_rolloff = 1.0;
+        cfg.colour_norm.max_channel_ratio = 10.0;
         cfg.colour_norm.max_gain = 10.0;
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
@@ -1006,9 +1333,11 @@ LUT_3D_SIZE 2
 
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
-        cfg.lut.enabled = true;
-        cfg.lut.path = Some(lut_path.clone());
+        cfg.lut.profile = crate::config::ColourProfile::Custom;
+        cfg.lut.custom_path = Some(lut_path.clone());
         cfg.colour_norm.enabled = false;
+        cfg.colour_norm.dehaze = 0.0;
+        cfg.colour_norm.highlight_rolloff = 1.0;
         cfg.gamma.enabled = false;
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
@@ -1049,16 +1378,18 @@ LUT_3D_SIZE 2
         hist1[1000] = 10;
         hist1[HIST_BINS + 100] = 20;
         hist1[2 * HIST_BINS + 100] = 20;
-        let (mins1, _, _) = compute_mins_and_gains(&hist1, 20, &cfg, &mut state).unwrap();
+        hist1[3 * HIST_BINS + 100] = 20;
+        let auto1 = compute_auto_colour_params(&hist1, 20, &cfg, &mut state).unwrap();
 
         let mut hist2 = [0u32; HIST_LEN];
         hist2[2000] = 20;
         hist2[HIST_BINS + 2000] = 20;
         hist2[2 * HIST_BINS + 2000] = 20;
-        let (mins2, _, _) = compute_mins_and_gains(&hist2, 20, &cfg, &mut state).unwrap();
+        hist2[3 * HIST_BINS + 2000] = 20;
+        let auto2 = compute_auto_colour_params(&hist2, 20, &cfg, &mut state).unwrap();
 
-        assert!(mins2[0] > mins1[0]);
-        assert!(mins2[0] < (2000.0 / 4095.0));
+        assert!(auto2.mins_709[0] > auto1.mins_709[0]);
+        assert!(auto2.mins_709[0] < (2000.0 / 4095.0));
     }
 
     #[test]
@@ -1067,30 +1398,32 @@ LUT_3D_SIZE 2
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
         cfg.gamma.enabled = false;
-        cfg.colour_norm.blackpoint = 0.0;
-        cfg.colour_norm.whitepoint = 1.0;
-        cfg.colour_norm.fixed = Some(FixedColourNorm {
-            mins: [0.0, 0.0, 0.0],
-            maxs: [0.5, 1.0, 0.8],
-        });
+        cfg.colour_norm.dehaze = 0.0;
+        cfg.colour_norm.highlight_rolloff = 1.0;
+        cfg.colour_norm.shadow_noise_floor = 0.0;
+        let fixed = FixedColourNorm {
+            wb_r: 1.5,
+            wb_b: 0.95,
+            luma_min: 0.0,
+            luma_max: 0.8,
+        };
+        cfg.colour_norm.fixed = Some(fixed);
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, 1, 1, &cfg).unwrap();
 
-        let expected_gains = [
-            1.0 / rec709_to_linear(0.5),
-            1.0 / rec709_to_linear(1.0),
-            1.0 / rec709_to_linear(0.8),
-        ];
-        for c in 0..3 {
-            assert!((pipeline.last_gains()[c] - expected_gains[c]).abs() < 1e-4);
-        }
-        assert_eq!(pipeline.last_mins(), [0.0, 0.0, 0.0]);
-        assert_eq!(pipeline.last_maxs(), [0.5, 1.0, 0.8]);
+        let expected_exp = 1.0 / rec709_to_linear(0.8);
+        assert!((pipeline.last_exposure_gain() - expected_exp).abs() < 1e-4);
+        assert_eq!(pipeline.last_colour_params(), fixed);
+        // Green WB is fixed at 1.0, so total green gain equals exposure_gain.
+        assert!((pipeline.last_gains()[1] - expected_exp).abs() < 1e-4);
+        assert!((pipeline.last_gains()[0] - 1.5 * expected_exp).abs() < 1e-4);
+        assert!((pipeline.last_gains()[2] - 0.95 * expected_exp).abs() < 1e-4);
 
         let in_lin = rec709_to_linear(16384.0 / 65535.0);
+        let wb = [1.5f32, 1.0, 0.95];
         for c in 0..3 {
-            let expected_709 = linear_to_rec709((in_lin * expected_gains[c]).clamp(0.0, 1.0));
+            let expected_709 = linear_to_rec709((in_lin * wb[c] * expected_exp).clamp(0.0, 1.0));
             let actual_709 = pixels[c] as f32 / 65535.0;
             assert!((actual_709 - expected_709).abs() < 1e-3);
         }

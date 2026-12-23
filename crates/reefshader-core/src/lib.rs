@@ -1,5 +1,6 @@
 pub mod colour;
 pub mod config;
+pub mod dehaze;
 pub mod error;
 pub mod gpu;
 pub mod lut;

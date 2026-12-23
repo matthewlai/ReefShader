@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use reefshader_core::colour::ColourBackend;
-use reefshader_core::config::ProcessingConfig;
+use reefshader_core::config::{FixedColourNorm, ProcessingConfig};
 use reefshader_core::overlay::available_overlay_fonts;
 use reefshader_core::preview::PreviewFrame;
 use reefshader_core::video::{EncoderInfo, VideoMetadata, available_encoders};
@@ -55,9 +55,8 @@ pub struct ReefShaderApp {
     original_tex: Option<TextureHandle>,
     last_process_ms: Option<f64>,
     last_frame_dims: Option<(u32, u32)>,
-    last_colour_gains: Option<[f32; 3]>,
-    last_colour_mins: Option<[f32; 3]>,
-    last_colour_maxs: Option<[f32; 3]>,
+    last_colour_params: Option<FixedColourNorm>,
+    last_exposure_gain: Option<f32>,
     viewport_size: (u32, u32),
 
     is_playing: bool,
@@ -114,9 +113,8 @@ impl ReefShaderApp {
             original_tex: None,
             last_process_ms: None,
             last_frame_dims: None,
-            last_colour_gains: None,
-            last_colour_mins: None,
-            last_colour_maxs: None,
+            last_colour_params: None,
+            last_exposure_gain: None,
             viewport_size: (1280, 720),
             is_playing: false,
             frame_in_flight: false,
@@ -225,9 +223,8 @@ impl ReefShaderApp {
         self.current_frame_index = frame.frame_index;
         self.last_process_ms = Some(frame.process_ms);
         self.last_frame_dims = Some((frame.width, frame.height));
-        self.last_colour_gains = Some(frame.colour_gains);
-        self.last_colour_mins = Some(frame.colour_mins);
-        self.last_colour_maxs = Some(frame.colour_maxs);
+        self.last_colour_params = Some(frame.colour_params);
+        self.last_exposure_gain = Some(frame.exposure_gain);
         if frame.lens_profile_name.is_some() {
             self.lens_profile_name = frame.lens_profile_name;
         }
@@ -296,9 +293,8 @@ impl ReefShaderApp {
             self.original_tex = None;
             self.last_process_ms = None;
             self.last_frame_dims = None;
-            self.last_colour_gains = None;
-            self.last_colour_mins = None;
-            self.last_colour_maxs = None;
+            self.last_colour_params = None;
+            self.last_exposure_gain = None;
             self.current_time_secs = 0.0;
             self.current_frame_index = 0;
             self.worker.send(WorkerCommand::UnloadVideo);
@@ -738,9 +734,9 @@ impl eframe::App for ReefShaderApp {
                     &mut self.global_export,
                     &self.available_encoders,
                     &self.available_fonts,
-                    self.last_colour_gains,
-                    self.last_colour_mins,
-                    self.last_colour_maxs,
+                    self.metadata.as_ref().map(|m| m.detected_colour_profile),
+                    self.last_colour_params,
+                    self.last_exposure_gain,
                     checked_count,
                     is_exporting,
                 )

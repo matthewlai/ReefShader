@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::colour::{ColourBackend, ColourPipeline};
-use crate::config::ProcessingConfig;
+use crate::config::{BuiltinLut, DetectedColourProfile, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
 use crate::overlay::DiveOverlayRenderer;
 use crate::stabilize::Stabilizer;
@@ -17,6 +17,7 @@ pub struct VideoMetadata {
     pub frame_count: usize,
     pub decoder_name: String,
     pub creation_time: Option<String>,
+    pub detected_colour_profile: DetectedColourProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +80,7 @@ fn stream_frame_rate(
 
 #[cfg(feature = "ffmpeg")]
 pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
-    let ictx = ffmpeg_next::format::input(path)?;
+    let mut ictx = ffmpeg_next::format::input(path)?;
     let stream = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)
@@ -135,15 +136,164 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         .map(|s| s.to_string())
         .or_else(|| stream.metadata().get("creation_time").map(|s| s.to_string()));
 
+    let width = video.width();
+    let height = video.height();
+    drop(video);
+    let detected_colour_profile = detect_colour_profile_in_context(&mut ictx);
+
     Ok(VideoMetadata {
-        width: video.width(),
-        height: video.height(),
+        width,
+        height,
         fps,
         duration_ms: duration_secs * 1000.0,
         frame_count,
         decoder_name,
         creation_time,
+        detected_colour_profile,
     })
+}
+
+/// Reads a single varint from a protobuf wire buffer.
+fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Finds the first length-delimited (`wire_type == 2`) sub-message for `target_field`.
+fn find_pb_bytes<'a>(buf: &'a [u8], target_field: u64) -> Option<&'a [u8]> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                read_pb_varint(buf, &mut pos)?;
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+            }
+            2 => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                let end = pos.checked_add(len)?;
+                if end > buf.len() {
+                    return None;
+                }
+                let slice = &buf[pos..end];
+                pos = end;
+                if field == target_field {
+                    return Some(slice);
+                }
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Finds the first varint (`wire_type == 0`) value for `target_field`.
+fn find_pb_varint(buf: &[u8], target_field: u64) -> Option<u64> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                let val = read_pb_varint(buf, &mut pos)?;
+                if field == target_field {
+                    return Some(val);
+                }
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+            }
+            2 => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                pos = pos.checked_add(len)?;
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Parses a DJI `djmd` (`dvtm_*.proto`) protobuf packet to detect the recording colour profile.
+/// Field path `2 -> 4 -> 1` stores `RecordingColorProfile` (`19` = D-Log M).
+pub(crate) fn detect_dji_colour_profile_from_djmd(data: &[u8]) -> Option<DetectedColourProfile> {
+    const DJI_COLOR_MODE_D_LOG_M: u64 = 19;
+    let clip_meta = find_pb_bytes(data, 2)?;
+    let colour_meta = find_pb_bytes(clip_meta, 4)?;
+    let color_mode = find_pb_varint(colour_meta, 1)?;
+    if color_mode == DJI_COLOR_MODE_D_LOG_M {
+        Some(DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM))
+    } else {
+        Some(DetectedColourProfile::Rec709)
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn detect_colour_profile_in_context(
+    ictx: &mut ffmpeg_next::format::context::Input,
+) -> DetectedColourProfile {
+    let djmd_tag = u32::from_le_bytes(*b"djmd");
+    let djmd_idx = ictx.streams().find_map(|s| {
+        let tag = unsafe { (*s.parameters().as_ptr()).codec_tag };
+        let is_djmd = tag == djmd_tag
+            || s.metadata()
+                .get("handler_name")
+                .is_some_and(|h| h.eq_ignore_ascii_case("CAM meta"));
+        is_djmd.then_some(s.index())
+    });
+    let Some(djmd_idx) = djmd_idx else {
+        return DetectedColourProfile::Rec709;
+    };
+
+    for (scanned, (stream, packet)) in ictx.packets().enumerate() {
+        if stream.index() == djmd_idx {
+            if let Some(data) = packet.data() {
+                if let Some(profile) = detect_dji_colour_profile_from_djmd(data) {
+                    return profile;
+                }
+            }
+            break;
+        }
+        if scanned >= 128 {
+            break;
+        }
+    }
+    DetectedColourProfile::Rec709
+}
+
+#[cfg(feature = "ffmpeg")]
+pub fn probe_detected_colour_profile(path: &Path) -> DetectedColourProfile {
+    ffmpeg_next::format::input(path)
+        .map(|mut ictx| detect_colour_profile_in_context(&mut ictx))
+        .unwrap_or(DetectedColourProfile::Rec709)
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+pub fn probe_detected_colour_profile(_path: &Path) -> DetectedColourProfile {
+    DetectedColourProfile::Rec709
 }
 
 /// Fast metadata-only probe that extracts `creation_time` without initializing a video decoder.
@@ -480,6 +630,8 @@ pub fn transcode_video_with_progress(
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+
+    pipeline.set_detected_colour_profile(Some(probe_detected_colour_profile(input)));
 
     let mut ictx = format::input(input)?;
     let mut octx = format::output(output)?;
@@ -1103,5 +1255,29 @@ mod tests {
         );
         assert!(seen_progress >= 1);
         assert!(!output.exists(), "partial output file should be cleaned up");
+    }
+
+    #[test]
+    fn probe_video_detects_dji_dlogm_from_djmd_stream() {
+        use super::{BuiltinLut, DetectedColourProfile, detect_dji_colour_profile_from_djmd};
+
+        init_ffmpeg().unwrap();
+        let meta = probe_video(&test_file("wobbegong.mp4")).unwrap();
+        assert_eq!(
+            meta.detected_colour_profile,
+            DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM)
+        );
+        // Synthetic protobuf: field 2 -> field 4 -> field 1 = 0 (Normal Rec.709)
+        let normal_pkt = [0x12, 0x04, 0x22, 0x02, 0x08, 0x00];
+        assert_eq!(
+            detect_dji_colour_profile_from_djmd(&normal_pkt),
+            Some(DetectedColourProfile::Rec709)
+        );
+        // Synthetic protobuf: field 2 -> field 4 -> field 1 = 19 (D-Log M)
+        let dlogm_pkt = [0x12, 0x04, 0x22, 0x02, 0x08, 0x13];
+        assert_eq!(
+            detect_dji_colour_profile_from_djmd(&dlogm_pkt),
+            Some(DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM))
+        );
     }
 }

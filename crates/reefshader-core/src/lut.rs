@@ -1,6 +1,10 @@
 use std::path::Path;
 
+use crate::config::{BuiltinLut, LutSource};
 use crate::error::{ReefShaderError, Result};
+
+const BUNDLED_DJI_DLOGM_CUBE: &str =
+    include_str!("../../../data/luts/DLOGM_REC709_65_CUBE_ZRG_V1.cube");
 
 /// A parsed Adobe/Resolve `.cube` 3D LUT stored in R-fastest order (`idx = b*N*N + g*N + r`).
 #[derive(Debug, Clone)]
@@ -17,6 +21,22 @@ impl Lut3D {
     pub fn load_cube(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
         Self::parse_cube(&text, path)
+    }
+
+    pub fn load_builtin(builtin: BuiltinLut) -> Result<Self> {
+        match builtin {
+            BuiltinLut::DjiDLogM => Self::parse_cube(
+                BUNDLED_DJI_DLOGM_CUBE,
+                Path::new("builtin://DLOGM_REC709_65_CUBE_ZRG_V1.cube"),
+            ),
+        }
+    }
+
+    pub fn load_source(source: &LutSource) -> Result<Self> {
+        match source {
+            LutSource::Builtin(b) => Self::load_builtin(*b),
+            LutSource::Custom(path) => Self::load_cube(path),
+        }
     }
 
     pub fn parse_cube(text: &str, path: &Path) -> Result<Self> {
@@ -255,5 +275,12 @@ DOMAIN_MAX 1.0 1.0 1.0
         let white = lut.sample([1.0, 1.0, 1.0]);
         assert!(black[0] <= 0.01 && black[1] <= 0.01 && black[2] <= 0.01);
         assert!(white[0] >= 0.95 && white[1] >= 0.95 && white[2] >= 0.95);
+    }
+
+    #[test]
+    fn load_builtin_dji_dlogm_lut() {
+        let lut = Lut3D::load_builtin(BuiltinLut::DjiDLogM).unwrap();
+        assert_eq!(lut.size, 65);
+        assert_eq!(lut.table.len(), 65 * 65 * 65);
     }
 }

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use reefshader_core::config::{
-    DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight, ProcessingConfig,
+    ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight,
+    ProcessingConfig,
 };
 use reefshader_core::overlay::parse_tz_offset_mins;
 
@@ -26,7 +27,11 @@ struct Cli {
     #[arg(long)]
     width: Option<u32>,
 
-    /// Optional .cube 3D LUT file applied as the first colour processing stage
+    /// Input colour profile: auto, rec709, dji-dlog-m, or custom (with --lut)
+    #[arg(long, default_value = "auto")]
+    colour_profile: String,
+
+    /// Custom .cube 3D LUT file applied as the first colour processing stage (implies --colour-profile custom)
     #[arg(long)]
     lut: Option<PathBuf>,
 
@@ -35,8 +40,16 @@ struct Cli {
     colour_norm: bool,
 
     /// Maximum per-channel normalisation gain
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = 4.2)]
     max_gain: f32,
+
+    /// Backscatter dehaze strength in [0.0, 1.0] (0.0 = disabled)
+    #[arg(long, default_value_t = 0.55)]
+    dehaze: f32,
+
+    /// Filmic highlight roll-off knee in (0.0, 1.0] (1.0 = hard clip)
+    #[arg(long, default_value_t = 0.67)]
+    highlight_rolloff: f32,
 
     /// Temporal smoothing factor in [0.0, 1.0)
     #[arg(long, default_value_t = 0.95)]
@@ -47,7 +60,7 @@ struct Cli {
     enable_gamma: bool,
 
     /// Gamma exponent
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.03)]
     gamma: f32,
 
     /// Enable Gyroflow stabilisation
@@ -144,11 +157,16 @@ fn main() -> Result<()> {
         config.scaling.width = Some(width);
     }
     if let Some(lut_path) = cli.lut {
-        config.lut.enabled = true;
-        config.lut.path = Some(lut_path);
+        config.lut.profile = ColourProfile::Custom;
+        config.lut.custom_path = Some(lut_path);
+    } else {
+        config.lut.profile = ColourProfile::parse(&cli.colour_profile)
+            .map_err(|e| anyhow::anyhow!(e))?;
     }
     config.colour_norm.enabled = cli.colour_norm;
     config.colour_norm.max_gain = cli.max_gain;
+    config.colour_norm.dehaze = cli.dehaze;
+    config.colour_norm.highlight_rolloff = cli.highlight_rolloff;
     config.colour_norm.temporal_smoothing = cli.temporal_smoothing;
     config.gamma.enabled = cli.enable_gamma;
     config.gamma.gamma = cli.gamma;
@@ -204,8 +222,10 @@ mod tests {
         assert!(cli.enable_gamma);
         assert!(cli.gyroflow);
         assert!(cli.underwater);
-        assert!((cli.max_gain - 10.0).abs() < 1e-6);
-        assert!((cli.gamma - 1.0).abs() < 1e-6);
+        assert!((cli.max_gain - 4.2).abs() < 1e-6);
+        assert!((cli.dehaze - 0.55).abs() < 1e-6);
+        assert!((cli.highlight_rolloff - 0.67).abs() < 1e-6);
+        assert!((cli.gamma - 1.03).abs() < 1e-6);
         assert!((cli.smoothness - 0.7).abs() < 1e-6);
         assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);
         assert!(cli.horizon_lock.is_none());

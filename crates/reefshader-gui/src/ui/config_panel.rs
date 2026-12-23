@@ -1,5 +1,10 @@
+use std::path::PathBuf;
+
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use reefshader_core::config::{FixedColourNorm, OverlayFontWeight};
+use reefshader_core::config::{
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, BuiltinLut, ColourProfile,
+    DetectedColourProfile, FixedColourNorm, OverlayFontWeight,
+};
 use reefshader_core::video::EncoderInfo;
 
 use crate::state::{ClipLook, GlobalExportConfig};
@@ -37,9 +42,9 @@ pub fn show_config_panel(
     global_export: &mut GlobalExportConfig,
     available_encoders: &[EncoderInfo],
     available_fonts: &[String],
-    last_colour_gains: Option<[f32; 3]>,
-    last_colour_mins: Option<[f32; 3]>,
-    last_colour_maxs: Option<[f32; 3]>,
+    detected_colour_profile: Option<DetectedColourProfile>,
+    last_colour_params: Option<FixedColourNorm>,
+    last_exposure_gain: Option<f32>,
     checked_count: usize,
     is_exporting: bool,
 ) -> ConfigPanelActions {
@@ -87,53 +92,116 @@ pub fn show_config_panel(
                 ui.separator();
 
                 if let Some(config) = clip_look {
-                // 0. Input LUT (first colour stage, e.g. D-Log M -> Rec.709)
+                // 0. Input Colour Profile (first colour stage, e.g. D-Log M -> Rec.709)
                 section_frame(ui, |ui| {
-                    if ui
-                        .checkbox(
-                            &mut config.lut.enabled,
-                            RichText::new("Input LUT").strong(),
-                        )
-                        .changed()
-                    {
-                        preview_changed = true;
-                    }
-
-                    ui.add_enabled_ui(config.lut.enabled, |ui| {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("LUT File:");
-                            let label = config
-                                .lut
-                                .path
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "Not selected".to_string());
-                            ui.label(RichText::new(label).small().weak());
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Browse .cube…").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Select 3D LUT (.cube)")
-                                    .add_filter("3D LUT (.cube)", &["cube"])
-                                    .pick_file()
-                                {
-                                    config.lut.path = Some(path);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Colour Profile").strong());
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let prev = config.lut.profile;
+                                egui::ComboBox::from_id_salt("colour_profile_combo")
+                                    .selected_text(config.lut.profile.label())
+                                    .width(135.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut config.lut.profile,
+                                            ColourProfile::Auto,
+                                            ColourProfile::Auto.label(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut config.lut.profile,
+                                            ColourProfile::Rec709,
+                                            ColourProfile::Rec709.label(),
+                                        );
+                                        for &builtin in BuiltinLut::ALL {
+                                            ui.selectable_value(
+                                                &mut config.lut.profile,
+                                                ColourProfile::Builtin(builtin),
+                                                builtin.label(),
+                                            );
+                                        }
+                                        ui.selectable_value(
+                                            &mut config.lut.profile,
+                                            ColourProfile::Custom,
+                                            ColourProfile::Custom.label(),
+                                        );
+                                    });
+                                if config.lut.profile != prev {
                                     preview_changed = true;
                                 }
-                            }
-                            if config.lut.path.is_some() && ui.small_button("Clear").clicked() {
-                                config.lut.path = None;
-                                preview_changed = true;
-                            }
-                        });
-                        ui.label(
-                            RichText::new("Applied before colour normalisation and gamma.")
-                                .small()
-                                .weak(),
+                            },
                         );
                     });
+
+                    ui.add_space(4.0);
+                    match config.lut.profile {
+                        ColourProfile::Auto => {
+                            let detected_text = match detected_colour_profile {
+                                Some(profile) => format!("Detected: {}", profile.label()),
+                                None => "Detecting…".to_string(),
+                            };
+                            ui.label(RichText::new(detected_text).small().weak());
+                        }
+                        ColourProfile::Rec709 => {
+                            ui.label(
+                                RichText::new("No input LUT applied (standard Rec.709).")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        ColourProfile::Builtin(builtin) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Applies bundled {} → Rec.709 LUT.",
+                                    builtin.label()
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                        ColourProfile::Custom => {
+                            let mut path_str = config
+                                .lut
+                                .custom_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut path_str)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Path to .cube 3D LUT file…"),
+                            );
+                            if resp.changed() {
+                                let trimmed = path_str.trim();
+                                config.lut.custom_path = if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(PathBuf::from(trimmed))
+                                };
+                                preview_changed = true;
+                            }
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Browse .cube…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Select 3D LUT (.cube)")
+                                        .add_filter("3D LUT (.cube)", &["cube"])
+                                        .pick_file()
+                                    {
+                                        config.lut.custom_path = Some(path);
+                                        preview_changed = true;
+                                    }
+                                }
+                                if config.lut.custom_path.is_some()
+                                    && ui.small_button("Clear").clicked()
+                                {
+                                    config.lut.custom_path = None;
+                                    preview_changed = true;
+                                }
+                            });
+                        }
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -154,16 +222,59 @@ pub fn show_config_panel(
                         ui.add_space(4.0);
                         let is_fixed = config.colour_norm.fixed.is_some();
 
+                        if labeled_slider_tip(
+                            ui,
+                            "Dehaze",
+                            "Linear-light Underwater Dark Channel Prior (UDCP) backscatter removal strength",
+                            &mut config.colour_norm.dehaze,
+                            0.0..=1.0,
+                            0.05,
+                        ) {
+                            preview_changed = true;
+                        }
+                        if labeled_slider_tip(
+                            ui,
+                            "Highlight Roll-off",
+                            "Filmic highlight shoulder knee in linear light (1.0 = hard clip)",
+                            &mut config.colour_norm.highlight_rolloff,
+                            0.40..=1.0,
+                            0.02,
+                        ) {
+                            preview_changed = true;
+                        }
+
+                        if labeled_slider_tip(
+                            ui,
+                            "Max Gain",
+                            "Maximum luminance exposure gain",
+                            &mut config.colour_norm.max_gain,
+                            1.0..=25.0,
+                            0.1,
+                        ) {
+                            preview_changed = true;
+                        }
+                        if labeled_slider_tip(
+                            ui,
+                            "Max Red WB Ratio",
+                            "Maximum red-to-green white-balance gain multiplier",
+                            &mut config.colour_norm.max_channel_ratio,
+                            1.0..=4.0,
+                            0.05,
+                        ) {
+                            preview_changed = true;
+                        }
+                        if labeled_slider_tip(
+                            ui,
+                            "Shadow Noise Floor",
+                            "Wiener SNR shadow floor: relaxes white-balance gain toward 1.0 in dark shadows to prevent red noise",
+                            &mut config.colour_norm.shadow_noise_floor,
+                            0.0..=0.05,
+                            0.001,
+                        ) {
+                            preview_changed = true;
+                        }
+
                         ui.add_enabled_ui(!is_fixed, |ui| {
-                            if labeled_slider(
-                                ui,
-                                "Max Gain",
-                                &mut config.colour_norm.max_gain,
-                                1.0..=25.0,
-                                0.1,
-                            ) {
-                                preview_changed = true;
-                            }
                             if labeled_slider(
                                 ui,
                                 "Temporal Smoothing",
@@ -175,15 +286,29 @@ pub fn show_config_panel(
                             }
                         });
 
+                        let max_wb_r = config.colour_norm.auto_wb_r_max();
+                        if let Some(ref mut fixed) = config.colour_norm.fixed {
+                            let clamped_r = fixed.wb_r.clamp(AUTO_WB_R_MIN, max_wb_r);
+                            let clamped_b = fixed.wb_b.clamp(AUTO_WB_B_MIN, AUTO_WB_B_MAX);
+                            if (clamped_r - fixed.wb_r).abs() > 1e-5
+                                || (clamped_b - fixed.wb_b).abs() > 1e-5
+                            {
+                                fixed.wb_r = clamped_r;
+                                fixed.wb_b = clamped_b;
+                                preview_changed = true;
+                            }
+                        }
+
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let mut fixed_mode = config.colour_norm.fixed.is_some();
-                            if ui.checkbox(&mut fixed_mode, "Fixed RGB levels").changed() {
+                            if ui.checkbox(&mut fixed_mode, "Fixed colour levels").changed() {
                                 if fixed_mode {
-                                    config.colour_norm.fixed = Some(FixedColourNorm {
-                                        mins: last_colour_mins.unwrap_or([0.0; 3]),
-                                        maxs: last_colour_maxs.unwrap_or([1.0; 3]),
-                                    });
+                                    let mut initial = last_colour_params.unwrap_or_default();
+                                    initial.wb_r = initial.wb_r.clamp(AUTO_WB_R_MIN, max_wb_r);
+                                    initial.wb_b =
+                                        initial.wb_b.clamp(AUTO_WB_B_MIN, AUTO_WB_B_MAX);
+                                    config.colour_norm.fixed = Some(initial);
                                 } else {
                                     config.colour_norm.fixed = None;
                                 }
@@ -199,7 +324,7 @@ pub fn show_config_panel(
                                                 egui::Button::new("Analyze Frame").small(),
                                             )
                                             .on_hover_text(
-                                                "Analyze the current frame and set black/white points to automatic values",
+                                                "Analyze the current frame and lock white balance & luminance levels to automatic values",
                                             )
                                             .clicked()
                                         {
@@ -212,65 +337,58 @@ pub fn show_config_panel(
 
                         ui.add_space(2.0);
                         let is_fixed_interactive = config.colour_norm.fixed.is_some();
-                        let channel_specs = [
-                            (
-                                "R",
-                                Color32::from_rgb(78, 24, 24),
-                                Color32::from_rgb(215, 68, 68),
-                                Color32::from_rgb(245, 120, 120),
-                            ),
-                            (
-                                "G",
-                                Color32::from_rgb(22, 70, 30),
-                                Color32::from_rgb(62, 185, 86),
-                                Color32::from_rgb(115, 225, 135),
-                            ),
-                            (
-                                "B",
-                                Color32::from_rgb(22, 44, 86),
-                                Color32::from_rgb(68, 138, 235),
-                                Color32::from_rgb(115, 175, 250),
-                            ),
-                        ];
-
-                        let mut display_mins = config
+                        let mut display_params = config
                             .colour_norm
                             .fixed
-                            .map(|f| f.mins)
-                            .or(last_colour_mins)
-                            .unwrap_or([0.0; 3]);
-                        let mut display_maxs = config
-                            .colour_norm
-                            .fixed
-                            .map(|f| f.maxs)
-                            .or(last_colour_maxs)
-                            .unwrap_or([1.0; 3]);
-                        let display_gains = last_colour_gains.unwrap_or([1.0; 3]);
+                            .or(last_colour_params)
+                            .unwrap_or_default();
+                        display_params.wb_r = display_params.wb_r.clamp(AUTO_WB_R_MIN, max_wb_r);
+                        display_params.wb_b =
+                            display_params.wb_b.clamp(AUTO_WB_B_MIN, AUTO_WB_B_MAX);
+                        let display_exposure = last_exposure_gain.unwrap_or(1.0);
 
                         let mut fixed_edited = false;
-                        for (c, &(label, rail_bg, active_fill, label_color)) in
-                            channel_specs.iter().enumerate()
-                        {
-                            if rgb_levels_bar(
+                        ui.add_enabled_ui(is_fixed_interactive, |ui| {
+                            if labeled_slider_tip(
                                 ui,
-                                label,
-                                rail_bg,
-                                active_fill,
-                                label_color,
-                                &mut display_mins[c],
-                                &mut display_maxs[c],
-                                display_gains[c],
-                                is_fixed_interactive,
+                                "Red WB",
+                                "Red white-balance gain relative to green (green WB is fixed at 1.0)",
+                                &mut display_params.wb_r,
+                                AUTO_WB_R_MIN..=max_wb_r,
+                                0.01,
                             ) {
                                 fixed_edited = true;
                             }
-                            ui.add_space(2.0);
+                            if labeled_slider_tip(
+                                ui,
+                                "Blue WB",
+                                "Blue white-balance gain relative to green (green WB is fixed at 1.0)",
+                                &mut display_params.wb_b,
+                                AUTO_WB_B_MIN..=AUTO_WB_B_MAX,
+                                0.01,
+                            ) {
+                                fixed_edited = true;
+                            }
+                        });
+
+                        ui.add_space(2.0);
+                        if rgb_levels_bar(
+                            ui,
+                            "Y",
+                            Color32::from_rgb(48, 52, 58),
+                            Color32::from_rgb(165, 175, 190),
+                            Color32::from_rgb(220, 225, 232),
+                            &mut display_params.luma_min,
+                            &mut display_params.luma_max,
+                            display_exposure,
+                            is_fixed_interactive,
+                        ) {
+                            fixed_edited = true;
                         }
 
                         if fixed_edited {
                             if let Some(ref mut fixed) = config.colour_norm.fixed {
-                                fixed.mins = display_mins;
-                                fixed.maxs = display_maxs;
+                                *fixed = display_params;
                                 preview_changed = true;
                             }
                         }
@@ -279,67 +397,39 @@ pub fn show_config_panel(
                             .id_salt("colour_norm_advanced")
                             .default_open(false)
                             .show(ui, |ui| {
-                                if labeled_slider(
-                                    ui,
-                                    "Blackpoint",
-                                    &mut config.colour_norm.blackpoint,
-                                    0.0..=0.45,
-                                    0.01,
-                                ) {
-                                    if config.colour_norm.whitepoint
-                                        <= config.colour_norm.blackpoint + 0.05
-                                    {
-                                        config.colour_norm.whitepoint =
-                                            (config.colour_norm.blackpoint + 0.05).min(1.0);
-                                    }
-                                    preview_changed = true;
-                                }
-                                if labeled_slider(
-                                    ui,
-                                    "Whitepoint",
-                                    &mut config.colour_norm.whitepoint,
-                                    0.55..=1.0,
-                                    0.01,
-                                ) {
-                                    if config.colour_norm.blackpoint
-                                        >= config.colour_norm.whitepoint - 0.05
-                                    {
-                                        config.colour_norm.blackpoint =
-                                            (config.colour_norm.whitepoint - 0.05).max(0.0);
-                                    }
-                                    preview_changed = true;
-                                }
-                                if labeled_slider(
-                                    ui,
-                                    "Quantile Low",
-                                    &mut config.colour_norm.quantile_low,
-                                    0.0..=0.1,
-                                    0.0005,
-                                ) {
-                                    preview_changed = true;
-                                }
-                                if labeled_slider(
-                                    ui,
-                                    "Quantile High",
-                                    &mut config.colour_norm.quantile_high,
-                                    0.9..=1.0,
-                                    0.001,
-                                ) {
-                                    preview_changed = true;
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label("Downsample Window");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(
-                                                &mut config.colour_norm.downsample_win,
-                                            )
-                                            .range(1..=16),
-                                        )
-                                        .changed()
-                                    {
+                                ui.add_enabled_ui(!is_fixed, |ui| {
+                                    if labeled_slider(
+                                        ui,
+                                        "Quantile Low",
+                                        &mut config.colour_norm.quantile_low,
+                                        0.0..=0.1,
+                                        0.0005,
+                                    ) {
                                         preview_changed = true;
                                     }
+                                    if labeled_slider(
+                                        ui,
+                                        "Quantile High",
+                                        &mut config.colour_norm.quantile_high,
+                                        0.9..=1.0,
+                                        0.001,
+                                    ) {
+                                        preview_changed = true;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("Downsample Window");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config.colour_norm.downsample_win,
+                                                )
+                                                .range(1..=16),
+                                            )
+                                            .changed()
+                                        {
+                                            preview_changed = true;
+                                        }
+                                    });
                                 });
                             });
                     });
@@ -962,6 +1052,34 @@ fn labeled_slider(
     changed
 }
 
+fn labeled_slider_tip(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label).on_hover_text(tooltip);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Slider::new(value, range)
+                        .step_by(step)
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .on_hover_text(tooltip)
+                .changed()
+            {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rgb_levels_bar(
     ui: &mut Ui,
@@ -1106,14 +1224,14 @@ fn rgb_levels_bar(
         );
 
         resp.on_hover_text(format!(
-            "{label} channel — Black: {:.3}, White: {:.3} (Gain: {:.2}×){}",
+            "Luminance ({label}) — Black: {:.3}, White: {:.3} (Exposure: {:.2}×){}",
             *min_val,
             *max_val,
             gain,
             if enabled {
-                "\nDrag left handle for black point, right handle for white point"
+                "\nDrag left handle for black level, right handle for white level"
             } else {
-                "\nEnable 'Fixed RGB levels' to adjust"
+                "\nEnable 'Fixed colour levels' to adjust"
             }
         ));
 

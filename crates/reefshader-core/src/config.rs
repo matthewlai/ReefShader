@@ -33,11 +33,125 @@ impl Default for ProcessingConfig {
     }
 }
 
+/// Bundled camera-to-Rec.709 3D LUTs shipped with ReefShader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BuiltinLut {
+    DjiDLogM,
+}
+
+impl BuiltinLut {
+    pub const ALL: &'static [Self] = &[Self::DjiDLogM];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DjiDLogM => "DJI D-Log M",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::DjiDLogM => "dji-dlog-m",
+        }
+    }
+}
+
+/// Colour profile automatically detected from a video file's container metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DetectedColourProfile {
+    #[default]
+    Rec709,
+    Builtin(BuiltinLut),
+}
+
+impl DetectedColourProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rec709 => "Rec.709",
+            Self::Builtin(lut) => lut.label(),
+        }
+    }
+}
+
+/// User-selected input colour profile / LUT mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ColourProfile {
+    /// Automatically detect the camera colour profile (e.g. DJI D-Log M → bundled LUT; else Rec.709).
+    #[default]
+    Auto,
+    /// Standard Rec.709 input (no LUT applied).
+    Rec709,
+    /// Explicitly apply a bundled camera LUT.
+    Builtin(BuiltinLut),
+    /// Apply a user-specified `.cube` 3D LUT file.
+    Custom,
+}
+
+impl ColourProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Rec709 => "Rec.709",
+            Self::Builtin(lut) => lut.label(),
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rec709" | "rec.709" | "bt709" | "none" => Ok(Self::Rec709),
+            "dji" | "dji-dlog-m" | "dlog-m" | "dlogm" => Ok(Self::Builtin(BuiltinLut::DjiDLogM)),
+            "custom" => Ok(Self::Custom),
+            other => Err(format!(
+                "Unknown colour profile '{other}'. Supported: auto, rec709, dji-dlog-m, custom"
+            )),
+        }
+    }
+}
+
+/// Concrete LUT source resolved for a frame.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LutSource {
+    Builtin(BuiltinLut),
+    Custom(PathBuf),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LutConfig {
-    pub enabled: bool,
-    /// Path to an Adobe/Resolve `.cube` 3D LUT file applied as the first colour stage.
-    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub profile: ColourProfile,
+    /// Path to an Adobe/Resolve `.cube` 3D LUT file (used when `profile == ColourProfile::Custom`).
+    pub custom_path: Option<PathBuf>,
+}
+
+impl LutConfig {
+    /// Resolves which LUT (if any) should be applied given the video's detected colour profile.
+    pub fn resolve(
+        &self,
+        detected: Option<DetectedColourProfile>,
+    ) -> std::result::Result<Option<LutSource>, String> {
+        match self.profile {
+            ColourProfile::Rec709 => Ok(None),
+            ColourProfile::Builtin(lut) => Ok(Some(LutSource::Builtin(lut))),
+            ColourProfile::Auto => match detected {
+                Some(DetectedColourProfile::Builtin(lut)) => Ok(Some(LutSource::Builtin(lut))),
+                Some(DetectedColourProfile::Rec709) | None => Ok(None),
+            },
+            ColourProfile::Custom => {
+                let path = self.custom_path.as_ref().ok_or_else(|| {
+                    "Custom colour profile is selected, but no .cube LUT file was specified"
+                        .to_string()
+                })?;
+                if path.as_os_str().is_empty() {
+                    return Err(
+                        "Custom colour profile is selected, but no .cube LUT file was specified"
+                            .to_string(),
+                    );
+                }
+                Ok(Some(LutSource::Custom(path.clone())))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,15 +180,57 @@ impl Default for GammaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            gamma: 1.0,
+            gamma: 1.03,
         }
     }
 }
 
+/// Minimum automatic red white-balance multiplier (green WB is fixed at 1.0).
+pub const AUTO_WB_R_MIN: f32 = 0.95;
+/// Minimum automatic blue white-balance multiplier (green WB is fixed at 1.0).
+pub const AUTO_WB_B_MIN: f32 = 0.88;
+/// Maximum automatic blue white-balance multiplier (green WB is fixed at 1.0).
+pub const AUTO_WB_B_MAX: f32 = 1.08;
+
+/// Fixed 3-stage colour parameters (white balance with green fixed at 1.0, plus luminance levels),
+/// using the exact same pipeline and valid ranges as automatic adjustment.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FixedColourNorm {
-    pub mins: [f32; 3],
-    pub maxs: [f32; 3],
+    /// Red white-balance multiplier (green WB is fixed at 1.0).
+    pub wb_r: f32,
+    /// Blue white-balance multiplier (green WB is fixed at 1.0).
+    pub wb_b: f32,
+    /// Post-WB luminance black level in Rec.709 space `[0.0, 1.0)`.
+    pub luma_min: f32,
+    /// Post-WB luminance white level in Rec.709 space `(luma_min, 1.0]`.
+    pub luma_max: f32,
+}
+
+impl Default for FixedColourNorm {
+    fn default() -> Self {
+        Self {
+            wb_r: 1.0,
+            wb_b: 1.0,
+            luma_min: 0.0,
+            luma_max: 1.0,
+        }
+    }
+}
+
+fn default_dehaze() -> f32 {
+    0.55
+}
+
+fn default_highlight_rolloff() -> f32 {
+    0.67
+}
+
+fn default_shadow_noise_floor() -> f32 {
+    0.012
+}
+
+fn default_max_channel_ratio() -> f32 {
+    1.85
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,24 +242,49 @@ pub struct ColourNormConfig {
     pub downsample_win: u32,
     pub quantile_low: f32,
     pub quantile_high: f32,
-    pub blackpoint: f32,
-    pub whitepoint: f32,
-    /// Optional fixed per-channel offsets and gains (bypasses automatic histogram analysis).
+    /// Linear-light Underwater Dark Channel Prior (UDCP) backscatter dehaze strength in [0.0, 1.0].
+    #[serde(default = "default_dehaze")]
+    pub dehaze: f32,
+    /// Linear-light filmic highlight shoulder knee in (0.0, 1.0]; 1.0 = hard clip.
+    #[serde(default = "default_highlight_rolloff")]
+    pub highlight_rolloff: f32,
+    /// Wiener SNR shadow noise floor (linear luminance `sigma^2`): smoothly relaxes white-balance
+    /// gain toward 1.0 in very dark shadows where sensor noise dominates.
+    #[serde(default = "default_shadow_noise_floor")]
+    pub shadow_noise_floor: f32,
+    /// Maximum allowed red-to-green white-balance gain multiplier.
+    #[serde(default = "default_max_channel_ratio")]
+    pub max_channel_ratio: f32,
+    /// Optional fixed per-channel offsets and gains (bypasses automatic analysis).
     #[serde(default)]
     pub fixed: Option<FixedColourNorm>,
+}
+
+impl ColourNormConfig {
+    /// Maximum automatic red white-balance multiplier (green WB is fixed at 1.0).
+    pub fn auto_wb_r_max(&self) -> f32 {
+        let cap = if self.max_channel_ratio.is_finite() && self.max_channel_ratio >= 1.0 {
+            self.max_channel_ratio.min(self.max_gain)
+        } else {
+            self.max_gain
+        };
+        cap.max(AUTO_WB_R_MIN)
+    }
 }
 
 impl Default for ColourNormConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_gain: 10.0,
+            max_gain: 4.2,
             temporal_smoothing: 0.95,
             downsample_win: 4,
-            quantile_low: 0.0005,
-            quantile_high: 0.995,
-            blackpoint: 0.0,
-            whitepoint: 1.0,
+            quantile_low: 0.006,
+            quantile_high: 0.980,
+            dehaze: default_dehaze(),
+            highlight_rolloff: default_highlight_rolloff(),
+            shadow_noise_floor: default_shadow_noise_floor(),
+            max_channel_ratio: default_max_channel_ratio(),
             fixed: None,
         }
     }
@@ -296,10 +477,10 @@ mod tests {
         assert!(cfg.gyroflow.enabled);
         assert!(cfg.gyroflow.underwater);
         assert!((cfg.gyroflow.light_refraction_coefficient - 1.33).abs() < 1e-6);
-        assert!((cfg.colour_norm.max_gain - 10.0).abs() < 1e-6);
-        assert!((cfg.colour_norm.blackpoint - 0.0).abs() < 1e-6);
-        assert!((cfg.colour_norm.whitepoint - 1.0).abs() < 1e-6);
-        assert!((cfg.gamma.gamma - 1.0).abs() < 1e-6);
+        assert!((cfg.colour_norm.max_gain - 4.2).abs() < 1e-6);
+        assert!((cfg.colour_norm.dehaze - 0.55).abs() < 1e-6);
+        assert!((cfg.colour_norm.highlight_rolloff - 0.67).abs() < 1e-6);
+        assert!((cfg.gamma.gamma - 1.03).abs() < 1e-6);
         assert!((cfg.gyroflow.smoothness - 0.7).abs() < 1e-6);
         assert_eq!(cfg.encode.bitrate_mbps, 20);
         assert!(cfg.encode.codec.is_none());

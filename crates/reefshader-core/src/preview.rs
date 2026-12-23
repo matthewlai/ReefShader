@@ -21,6 +21,8 @@ pub struct PreviewFrame {
     pub colour_gains: [f32; 3],
     pub colour_mins: [f32; 3],
     pub colour_maxs: [f32; 3],
+    pub colour_params: FixedColourNorm,
+    pub exposure_gain: f32,
 }
 
 fn compute_preview_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -49,17 +51,36 @@ fn resize_rgba16(
         return;
     }
     let sw = src_w as usize;
+    let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+
     for y in 0..dh {
-        let sy = ((y as u64) * (src_h as u64) / (dst_h as u64)) as usize;
-        let src_row = sy * sw * 4;
+        let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
         let dst_row = y * dw * 4;
         for x in 0..dw {
-            let sx = ((x as u64) * (src_w as u64) / (dst_w as u64)) as usize;
-            let s_off = src_row + sx * 4;
+            let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+
+            let p00 = row0 + x0 * 4;
+            let p10 = row0 + x1 * 4;
+            let p01 = row1 + x0 * 4;
+            let p11 = row1 + x1 * 4;
             let d_off = dst_row + x * 4;
-            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+            for c in 0..4 {
+                let top = src[p00 + c] as f32 + (src[p10 + c] as f32 - src[p00 + c] as f32) * wx;
+                let bot = src[p01 + c] as f32 + (src[p11 + c] as f32 - src[p01 + c] as f32) * wx;
+                dst[d_off + c] = (top + (bot - top) * wy).round().clamp(0.0, 65535.0) as u16;
+            }
         }
     }
 }
@@ -275,6 +296,11 @@ impl PreviewSession {
                 );
                 let key = (src_fmt, src_w, src_h, dst_w, dst_h);
                 if self.to_rgba_key != Some(key) {
+                    let flags = if dst_w < src_w || dst_h < src_h {
+                        scaling::Flags::AREA
+                    } else {
+                        scaling::Flags::BILINEAR
+                    };
                     let mut scaler = scaling::Context::get(
                         src_fmt,
                         src_w,
@@ -282,7 +308,7 @@ impl PreviewSession {
                         ffmpeg_next::format::Pixel::RGBA64LE,
                         dst_w,
                         dst_h,
-                        scaling::Flags::FAST_BILINEAR,
+                        flags,
                     )?;
                     let src_full = frame_to_scale.color_range() == ffmpeg_next::color::Range::JPEG;
                     crate::video::configure_sws_bt709(&mut scaler, src_full, true);
@@ -454,6 +480,7 @@ impl PreviewSession {
                 (out_w, out_h),
             )?;
 
+            pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
             pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
 
             resize_rgba16(
@@ -478,6 +505,7 @@ impl PreviewSession {
             self.out_rgba_buf.resize(self.raw_preview_buf.len(), 0);
             self.out_rgba_buf.copy_from_slice(&self.raw_preview_buf);
 
+            pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
             pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
             self.stabilizer
                 .as_ref()
@@ -545,11 +573,13 @@ impl PreviewSession {
             colour_gains: pipeline.last_gains(),
             colour_mins: pipeline.last_mins(),
             colour_maxs: pipeline.last_maxs(),
+            colour_params: pipeline.last_colour_params(),
+            exposure_gain: pipeline.last_exposure_gain(),
         })
     }
 
     /// Runs automatic colour normalisation analysis on the currently cached frame and returns
-    /// the resulting per-channel black/white bounds (`mins` and `maxs`).
+    /// the resulting 3-stage white-balance and luminance levels.
     pub fn analyze_current_frame(
         &mut self,
         config: &ProcessingConfig,
@@ -560,10 +590,7 @@ impl PreviewSession {
         auto_cfg.colour_norm.enabled = true;
         auto_cfg.colour_norm.fixed = None;
         let frame = self.render_current_frame(&auto_cfg, pipeline, max_preview_size, false)?;
-        Ok(FixedColourNorm {
-            mins: frame.colour_mins,
-            maxs: frame.colour_maxs,
-        })
+        Ok(frame.colour_params)
     }
 }
 
@@ -584,6 +611,7 @@ pub fn export_snapshot_png(
     use ffmpeg_next::{Packet, Rational, Rescale, codec, format, frame, media, software::scaling};
 
     let meta = probe_video(input)?;
+    pipeline.set_detected_colour_profile(Some(meta.detected_colour_profile));
     let (out_w, out_h) = compute_output_dimensions(meta.width, meta.height, config)?;
 
     let mut ictx = format::input(input)?;
@@ -850,14 +878,15 @@ mod tests {
             .unwrap();
         assert!(frame_mid.frame_time_secs >= 1.5);
 
-        // Analyze current frame returns valid [min, max] bounds.
+        // Analyze current frame returns valid 3-stage white-balance and luminance bounds.
         let analyzed = session
             .analyze_current_frame(&cfg, &mut pipeline, (320, 240))
             .unwrap();
-        for c in 0..3 {
-            assert!(analyzed.mins[c].is_finite() && analyzed.maxs[c].is_finite());
-            assert!(analyzed.maxs[c] > analyzed.mins[c]);
-        }
+        assert!(analyzed.wb_r.is_finite() && analyzed.wb_r >= crate::config::AUTO_WB_R_MIN);
+        assert!(analyzed.wb_b.is_finite() && analyzed.wb_b >= crate::config::AUTO_WB_B_MIN);
+        assert!(analyzed.wb_b <= crate::config::AUTO_WB_B_MAX);
+        assert!(analyzed.luma_min.is_finite() && analyzed.luma_max.is_finite());
+        assert!(analyzed.luma_max > analyzed.luma_min);
 
         // Full-resolution PNG snapshot export (side-by-side).
         let snap_path = std::env::temp_dir().join("reefshader_test_snapshot.png");
