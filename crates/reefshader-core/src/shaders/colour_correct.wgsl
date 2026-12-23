@@ -18,7 +18,7 @@ struct Params {
     _pad1: u32,
     luma_min_lin: f32,
     exposure_gain: f32,
-    shadow_noise_floor: f32,
+    _pad2: u32,
     gains_lin: vec4<f32>,
     lut_domain_min: vec4<f32>,
     lut_domain_max: vec4<f32>,
@@ -254,12 +254,8 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (params.colour_norm_enabled != 0u) {
-        // Stage 2: Pure Multiplicative White Balance with Wiener SNR noise-floor weight.
-        // Lit subjects get full multiplicative red recovery; dark cave noise relaxes smoothly toward 1.0.
-        let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
-        let w = luma / (luma + max(params.shadow_noise_floor, 1e-6));
-        let eff_wb = mix(vec3<f32>(1.0), params.gains_lin.xyz, w);
-        rgb = rgb * eff_wb;
+        // Stage 2: Pure Multiplicative White Balance (green WB fixed at 1.0).
+        rgb = rgb * params.gains_lin.xyz;
 
         // Stage 3: Luminance-only Exposure & Black-Floor (preserves neutral shadows & hues)
         let luma_wb = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;

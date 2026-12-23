@@ -39,16 +39,16 @@ struct Cli {
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
     colour_norm: bool,
 
-    /// Maximum per-channel normalisation gain
-    #[arg(long, default_value_t = 4.2)]
+    /// Maximum automatic luminance exposure gain
+    #[arg(long, default_value_t = 3.0)]
     max_gain: f32,
 
     /// Backscatter dehaze strength in [0.0, 1.0] (0.0 = disabled)
-    #[arg(long, default_value_t = 0.55)]
+    #[arg(long, default_value_t = 0.50)]
     dehaze: f32,
 
     /// Filmic highlight roll-off knee in (0.0, 1.0] (1.0 = hard clip)
-    #[arg(long, default_value_t = 0.67)]
+    #[arg(long, default_value_t = 0.78)]
     highlight_rolloff: f32,
 
     /// Temporal smoothing factor in [0.0, 1.0)
@@ -222,9 +222,9 @@ mod tests {
         assert!(cli.enable_gamma);
         assert!(cli.gyroflow);
         assert!(cli.underwater);
-        assert!((cli.max_gain - 4.2).abs() < 1e-6);
-        assert!((cli.dehaze - 0.55).abs() < 1e-6);
-        assert!((cli.highlight_rolloff - 0.67).abs() < 1e-6);
+        assert!((cli.max_gain - 3.0).abs() < 1e-6);
+        assert!((cli.dehaze - 0.50).abs() < 1e-6);
+        assert!((cli.highlight_rolloff - 0.78).abs() < 1e-6);
         assert!((cli.gamma - 1.03).abs() < 1e-6);
         assert!((cli.smoothness - 0.7).abs() < 1e-6);
         assert!((cli.adaptive_zoom - 4.0).abs() < 1e-6);

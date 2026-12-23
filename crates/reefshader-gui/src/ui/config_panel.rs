@@ -263,16 +263,6 @@ pub fn show_config_panel(
                         ) {
                             preview_changed = true;
                         }
-                        if labeled_slider_tip(
-                            ui,
-                            "Shadow Noise Floor",
-                            "Wiener SNR shadow floor: relaxes white-balance gain toward 1.0 in dark shadows to prevent red noise",
-                            &mut config.colour_norm.shadow_noise_floor,
-                            0.0..=0.05,
-                            0.001,
-                        ) {
-                            preview_changed = true;
-                        }
 
                         ui.add_enabled_ui(!is_fixed, |ui| {
                             if labeled_slider(

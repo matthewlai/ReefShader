@@ -218,19 +218,15 @@ impl Default for FixedColourNorm {
 }
 
 fn default_dehaze() -> f32 {
-    0.55
+    0.50
 }
 
 fn default_highlight_rolloff() -> f32 {
-    0.67
-}
-
-fn default_shadow_noise_floor() -> f32 {
-    0.012
+    0.78
 }
 
 fn default_max_channel_ratio() -> f32 {
-    1.85
+    1.70
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,10 +244,6 @@ pub struct ColourNormConfig {
     /// Linear-light filmic highlight shoulder knee in (0.0, 1.0]; 1.0 = hard clip.
     #[serde(default = "default_highlight_rolloff")]
     pub highlight_rolloff: f32,
-    /// Wiener SNR shadow noise floor (linear luminance `sigma^2`): smoothly relaxes white-balance
-    /// gain toward 1.0 in very dark shadows where sensor noise dominates.
-    #[serde(default = "default_shadow_noise_floor")]
-    pub shadow_noise_floor: f32,
     /// Maximum allowed red-to-green white-balance gain multiplier.
     #[serde(default = "default_max_channel_ratio")]
     pub max_channel_ratio: f32,
@@ -276,14 +268,13 @@ impl Default for ColourNormConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_gain: 4.2,
+            max_gain: 3.0,
             temporal_smoothing: 0.95,
             downsample_win: 4,
             quantile_low: 0.006,
-            quantile_high: 0.980,
+            quantile_high: 0.982,
             dehaze: default_dehaze(),
             highlight_rolloff: default_highlight_rolloff(),
-            shadow_noise_floor: default_shadow_noise_floor(),
             max_channel_ratio: default_max_channel_ratio(),
             fixed: None,
         }
@@ -477,9 +468,11 @@ mod tests {
         assert!(cfg.gyroflow.enabled);
         assert!(cfg.gyroflow.underwater);
         assert!((cfg.gyroflow.light_refraction_coefficient - 1.33).abs() < 1e-6);
-        assert!((cfg.colour_norm.max_gain - 4.2).abs() < 1e-6);
-        assert!((cfg.colour_norm.dehaze - 0.55).abs() < 1e-6);
-        assert!((cfg.colour_norm.highlight_rolloff - 0.67).abs() < 1e-6);
+        assert!((cfg.colour_norm.max_gain - 3.0).abs() < 1e-6);
+        assert!((cfg.colour_norm.dehaze - 0.50).abs() < 1e-6);
+        assert!((cfg.colour_norm.highlight_rolloff - 0.78).abs() < 1e-6);
+        assert!((cfg.colour_norm.max_channel_ratio - 1.70).abs() < 1e-6);
+        assert!((cfg.colour_norm.quantile_high - 0.982).abs() < 1e-6);
         assert!((cfg.gamma.gamma - 1.03).abs() < 1e-6);
         assert!((cfg.gyroflow.smoothness - 0.7).abs() < 1e-6);
         assert_eq!(cfg.encode.bitrate_mbps, 20);

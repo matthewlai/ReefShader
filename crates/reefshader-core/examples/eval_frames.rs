@@ -122,10 +122,6 @@ fn main() {
                 i += 1;
                 cfg.colour_norm.highlight_rolloff = args[i].parse().unwrap();
             }
-            "--shadow-noise-floor" => {
-                i += 1;
-                cfg.colour_norm.shadow_noise_floor = args[i].parse().unwrap();
-            }
             "--max-channel-ratio" => {
                 i += 1;
                 cfg.colour_norm.max_channel_ratio = args[i].parse().unwrap();

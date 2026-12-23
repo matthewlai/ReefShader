@@ -109,7 +109,7 @@ struct ShaderParams {
     _pad1: u32,
     luma_min_lin: f32,
     exposure_gain: f32,
-    shadow_noise_floor: f32,
+    _pad2: u32,
     gains_lin: [f32; 4],
     lut_domain_min: [f32; 4],
     lut_domain_max: [f32; 4],
@@ -479,19 +479,8 @@ fn compute_auto_colour_params(
         + 0.7152 * (means_lin[1] * wb_gains[1])
         + 0.0722 * (means_lin[2] * wb_gains[2]);
     let wb_luma_scale = (luma_after / luma_before.max(1e-5)).clamp(0.8, 1.5);
-    let floor = cfg.shadow_noise_floor.max(0.0);
-    let w_min = if floor > 0.0 {
-        luma_min_lin / (luma_min_lin + floor)
-    } else {
-        1.0
-    };
-    let w_max = if floor > 0.0 {
-        luma_max_lin / (luma_max_lin + floor)
-    } else {
-        1.0
-    };
-    let adj_luma_min = luma_min_lin * (1.0 + w_min * (wb_luma_scale - 1.0));
-    let adj_luma_max = luma_max_lin * (1.0 + w_max * (wb_luma_scale - 1.0));
+    let adj_luma_min = luma_min_lin * wb_luma_scale;
+    let adj_luma_max = luma_max_lin * wb_luma_scale;
     let exposure_gain = (1.0 / (adj_luma_max - adj_luma_min).max(1e-5)).clamp(0.5, cfg.max_gain);
 
     let display_gains = [
@@ -679,7 +668,6 @@ pub fn process_rgba16_cpu(
     let norm_enabled = norm.enabled;
     let side_by_side = config.output.side_by_side;
     let shoulder_knee = norm.highlight_rolloff;
-    let noise_floor = norm.shadow_noise_floor.max(1e-6);
 
     for y in 0..h {
         let row_off = y * w * 4;
@@ -690,12 +678,9 @@ pub fn process_rgba16_cpu(
             let off = row_off + x * 4;
             let mut rgb = lin_rgb[y * w + x];
             if norm_enabled {
-                // Stage 2: Multiplicative White Balance with Wiener SNR noise-floor weight.
-                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                let w_snr = luma / (luma + noise_floor);
+                // Stage 2: Pure Multiplicative White Balance (green WB fixed at 1.0).
                 for c in 0..3 {
-                    let eff_wb = 1.0 + w_snr * (wb_gains[c] - 1.0);
-                    rgb[c] *= eff_wb;
+                    rgb[c] *= wb_gains[c];
                 }
                 // Stage 3: Luminance-only Exposure & Black-Floor.
                 let luma_wb = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
@@ -1142,7 +1127,7 @@ impl GpuColourEngine {
             _pad1: 0,
             luma_min_lin: 0.0,
             exposure_gain: 1.0,
-            shadow_noise_floor: config.colour_norm.shadow_noise_floor,
+            _pad2: 0,
             gains_lin: [1.0; 4],
             lut_domain_min,
             lut_domain_max,
@@ -1400,7 +1385,6 @@ LUT_3D_SIZE 2
         cfg.gamma.enabled = false;
         cfg.colour_norm.dehaze = 0.0;
         cfg.colour_norm.highlight_rolloff = 1.0;
-        cfg.colour_norm.shadow_noise_floor = 0.0;
         let fixed = FixedColourNorm {
             wb_r: 1.5,
             wb_b: 0.95,
