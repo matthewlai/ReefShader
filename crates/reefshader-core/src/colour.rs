@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 
-use crate::ancuti::{AncutiTemporalState, apply_ancuti_rgb};
+use crate::ancuti::{AncutiTemporalState, apply_ancuti_rgb, build_pow_lut, sample_lut_01};
+use crate::ancuti_gpu::GpuAncutiEngine;
+use crate::dehaze_gpu::GpuUdcpEngine;
 use crate::config::{
     AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, ColourNormMethod,
     DetectedColourProfile, FixedColourNorm, LutSource, ProcessingConfig,
@@ -309,14 +312,24 @@ impl ColourPipeline {
             };
 
         if config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti {
-            return process_rgba16_ancuti(
-                pixels,
-                width,
-                height,
-                config,
-                active_lut.map(|(_, l)| l),
-                &mut self.state,
-            );
+            return match &mut self.backend {
+                PipelineBackend::Gpu(engine) => engine.process_rgba16_ancuti(
+                    pixels,
+                    width,
+                    height,
+                    config,
+                    active_lut,
+                    &mut self.state,
+                ),
+                PipelineBackend::Cpu => process_rgba16_ancuti(
+                    pixels,
+                    width,
+                    height,
+                    config,
+                    active_lut.map(|(_, l)| l),
+                    &mut self.state,
+                ),
+            };
         }
 
         match &mut self.backend {
@@ -578,23 +591,44 @@ pub fn process_rgba16_ancuti(
 ) -> Result<()> {
     let w = width as usize;
     let h = height as usize;
+    let len = w * h;
     let inv_65535 = 1.0 / 65535.0;
 
-    let mut rgb = vec![[0.0f32; 3]; w * h];
-    for i in 0..(w * h) {
-        let off = i * 4;
-        let mut px = [
-            pixels[off] as f32 * inv_65535,
-            pixels[off + 1] as f32 * inv_65535,
-            pixels[off + 2] as f32 * inv_65535,
-        ];
-        if let Some(l) = lut {
-            px = l.sample(px);
-        }
-        rgb[i] = px;
-    }
+    let mut rgb = std::mem::take(&mut state.ancuti_state.scratch.rgb_work);
+    rgb.resize(len, [0.0; 3]);
 
-    let wb_gains = apply_ancuti_rgb(&mut rgb, w, h, &config.colour_norm, &mut state.ancuti_state)?;
+    let chunk_px = 65_536usize.max(w * 8);
+    rgb.par_chunks_mut(chunk_px)
+        .zip(pixels.par_chunks(chunk_px * 4))
+        .for_each(|(rgb_chunk, px_chunk)| {
+            if let Some(l) = lut {
+                for (dst, src) in rgb_chunk.iter_mut().zip(px_chunk.chunks_exact(4)) {
+                    let px = [
+                        src[0] as f32 * inv_65535,
+                        src[1] as f32 * inv_65535,
+                        src[2] as f32 * inv_65535,
+                    ];
+                    *dst = l.sample(px);
+                }
+            } else {
+                for (dst, src) in rgb_chunk.iter_mut().zip(px_chunk.chunks_exact(4)) {
+                    *dst = [
+                        src[0] as f32 * inv_65535,
+                        src[1] as f32 * inv_65535,
+                        src[2] as f32 * inv_65535,
+                    ];
+                }
+            }
+        });
+
+    let res = apply_ancuti_rgb(&mut rgb, w, h, &config.colour_norm, &mut state.ancuti_state);
+    let wb_gains = match res {
+        Ok(g) => g,
+        Err(e) => {
+            state.ancuti_state.scratch.rgb_work = rgb;
+            return Err(e);
+        }
+    };
     state.last_gains = wb_gains;
     state.last_mins = [0.0; 3];
     state.last_maxs = [1.0; 3];
@@ -603,26 +637,34 @@ pub fn process_rgba16_ancuti(
 
     let half_w = w / 2;
     let side_by_side = config.output.side_by_side;
-    let gamma_enabled = config.gamma.enabled;
-    let gamma = config.gamma.gamma;
+    let apply_gamma = config.gamma.enabled && (config.gamma.gamma - 1.0).abs() >= 1e-6;
+    let out_gamma_lut = apply_gamma.then(|| build_pow_lut(config.gamma.gamma));
 
-    for y in 0..h {
-        let row_off = y * w * 4;
-        for x in 0..w {
-            if side_by_side && x >= half_w {
-                continue;
-            }
-            let off = row_off + x * 4;
-            let p = rgb[y * w + x];
-            for c in 0..3 {
-                let mut v = p[c].clamp(0.0, 1.0);
-                if gamma_enabled {
-                    v = v.powf(gamma);
+    pixels
+        .par_chunks_mut(w * 4)
+        .zip(rgb.par_chunks(w))
+        .for_each(|(px_row, rgb_row)| {
+            let x_end = if side_by_side { half_w } else { w };
+            if let Some(ref glut) = out_gamma_lut {
+                for x in 0..x_end {
+                    let off = x * 4;
+                    let p = rgb_row[x];
+                    px_row[off] = (sample_lut_01(glut, p[0]) * 65535.0).round() as u16;
+                    px_row[off + 1] = (sample_lut_01(glut, p[1]) * 65535.0).round() as u16;
+                    px_row[off + 2] = (sample_lut_01(glut, p[2]) * 65535.0).round() as u16;
                 }
-                pixels[off + c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            } else {
+                for x in 0..x_end {
+                    let off = x * 4;
+                    let p = rgb_row[x];
+                    px_row[off] = (p[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    px_row[off + 1] = (p[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    px_row[off + 2] = (p[2].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                }
             }
-        }
-    }
+        });
+
+    state.ancuti_state.scratch.rgb_work = rgb;
     Ok(())
 }
 
@@ -801,6 +843,8 @@ struct GpuColourEngine {
     t_map_buf: wgpu::Buffer,
     t_map_cap: usize,
     buffers: Option<GpuBuffers>,
+    ancuti: Option<GpuAncutiEngine>,
+    udcp: Option<GpuUdcpEngine>,
 }
 
 impl GpuColourEngine {
@@ -935,13 +979,51 @@ impl GpuColourEngine {
             t_map_buf,
             t_map_cap: 1,
             buffers: None,
+            ancuti: None,
+            udcp: None,
         })
     }
 
-    fn upload_t_map(&mut self, t_map: &[f32]) -> bool {
-        let mut rebound = false;
-        if t_map.len() > self.t_map_cap {
-            let new_cap = t_map.len().next_power_of_two();
+    fn process_rgba16_ancuti(
+        &mut self,
+        pixels: &mut [u16],
+        width: u32,
+        height: u32,
+        config: &ProcessingConfig,
+        active_lut: Option<(&LutSource, &Lut3D)>,
+        state: &mut ColourState,
+    ) -> Result<()> {
+        let lut_rebound = self.ensure_lut(active_lut);
+        let _ = self.ensure_buffers(width, height, lut_rebound);
+        let ancuti = self
+            .ancuti
+            .get_or_insert_with(|| GpuAncutiEngine::new(&self.ctx.device));
+        let bufs = self.buffers.as_ref().unwrap();
+        let (wb_gains, fixed_params) = ancuti.process_rgba16(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &bufs.in_pixels,
+            &bufs.out_pixels,
+            &bufs.out_staging,
+            &self.lut_buf,
+            pixels,
+            width,
+            height,
+            config,
+            active_lut.map(|(_, l)| l),
+            &mut state.ancuti_state,
+        )?;
+        state.last_gains = wb_gains;
+        state.last_mins = [0.0; 3];
+        state.last_maxs = [1.0; 3];
+        state.last_colour_params = fixed_params;
+        state.last_exposure_gain = 1.0;
+        Ok(())
+    }
+
+    fn ensure_t_map_cap(&mut self, needed: usize) -> bool {
+        if needed > self.t_map_cap {
+            let new_cap = needed.next_power_of_two();
             self.t_map_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dehaze-tmap"),
                 size: (new_cap * std::mem::size_of::<f32>()) as u64,
@@ -949,12 +1031,10 @@ impl GpuColourEngine {
                 mapped_at_creation: false,
             });
             self.t_map_cap = new_cap;
-            rebound = true;
+            true
+        } else {
+            false
         }
-        self.ctx
-            .queue
-            .write_buffer(&self.t_map_buf, 0, bytemuck::cast_slice(t_map));
-        rebound
     }
 
     fn ensure_lut(&mut self, active_lut: Option<(&LutSource, &Lut3D)>) -> bool {
@@ -1158,27 +1238,42 @@ impl GpuColourEngine {
             None => (0u32, 2u32, [0.0; 4], [1.0, 1.0, 1.0, 0.0]),
         };
 
-        let (dehaze_enabled, dehaze_w, dehaze_h, veiling_light, t_map_rebound) =
-            if config.colour_norm.dehaze > 1e-4 {
-                let (veiling, dw, dh, t_map) = crate::dehaze::estimate_udcp_from_rgba16(
-                    pixels,
-                    width as usize,
-                    height as usize,
-                    active_lut.map(|(_, l)| l),
-                    config.colour_norm.dehaze,
-                    0.30,
-                );
-                let rebound = self.upload_t_map(&t_map);
-                (
-                    1u32,
-                    dw as u32,
-                    dh as u32,
-                    [veiling[0], veiling[1], veiling[2], 0.0],
-                    rebound,
-                )
-            } else {
-                (0u32, 1u32, 1u32, [0.0; 4], false)
-            };
+        let lut_rebound = self.ensure_lut(active_lut);
+        let dehaze_active = config.colour_norm.dehaze > 1e-4;
+        let t_map_rebound = if dehaze_active {
+            let dw = width.div_ceil(4).max(1) as usize;
+            let dh = height.div_ceil(4).max(1) as usize;
+            self.ensure_t_map_cap(dw * dh)
+        } else {
+            false
+        };
+        let _ = self.ensure_buffers(width, height, lut_rebound || t_map_rebound);
+        let bufs = self.buffers.as_ref().unwrap();
+
+        self.ctx
+            .queue
+            .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(pixels));
+
+        let (dehaze_enabled, dehaze_w, dehaze_h, veiling_light) = if dehaze_active {
+            let udcp = self
+                .udcp
+                .get_or_insert_with(|| GpuUdcpEngine::new(&self.ctx.device));
+            let (veiling, dw, dh) = udcp.estimate_into_t_map(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &bufs.in_pixels,
+                &self.lut_buf,
+                &self.t_map_buf,
+                width,
+                height,
+                active_lut.map(|(_, l)| l),
+                config.colour_norm.dehaze,
+                0.30,
+            )?;
+            (1u32, dw, dh, veiling)
+        } else {
+            (0u32, 1u32, 1u32, [0.0; 4])
+        };
 
         let mut params = ShaderParams {
             width,
@@ -1207,13 +1302,7 @@ impl GpuColourEngine {
             veiling_light,
         };
 
-        let lut_rebound = self.ensure_lut(active_lut);
-        let _ = self.ensure_buffers(width, height, lut_rebound || t_map_rebound);
         let bufs = self.buffers.as_ref().unwrap();
-
-        self.ctx
-            .queue
-            .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(pixels));
 
         if config.colour_norm.enabled {
             if let Some(fixed) = config.colour_norm.fixed {
@@ -1486,5 +1575,169 @@ LUT_3D_SIZE 2
             let actual_709 = pixels[c] as f32 / 65535.0;
             assert!((actual_709 - expected_709).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn cpu_ancuti_preserves_side_by_side_and_applies_gamma() {
+        let w = 64u32;
+        let h = 48u32;
+        let mut pixels = vec![0u16; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let tx = x as f32 / (w - 1) as f32;
+                let ty = y as f32 / (h - 1) as f32;
+                pixels[off] = ((0.04 + 0.08 * tx) * 65535.0) as u16;
+                pixels[off + 1] = ((0.22 + 0.45 * ty) * 65535.0) as u16;
+                pixels[off + 2] = ((0.30 + 0.50 * (1.0 - tx)) * 65535.0) as u16;
+                pixels[off + 3] = 65535;
+            }
+        }
+        let orig = pixels.clone();
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.colour_norm.method = ColourNormMethod::Ancuti;
+        cfg.colour_norm.temporal_smoothing = 0.0;
+        cfg.output.side_by_side = true;
+        cfg.gamma.enabled = true;
+        cfg.gamma.gamma = 1.1;
+
+        let mut pipeline = ColourPipeline::new(true).unwrap();
+        pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
+
+        // Right half untouched
+        for y in 0..h {
+            for x in (w / 2)..w {
+                let off = ((y * w + x) * 4) as usize;
+                assert_eq!(&pixels[off..off + 4], &orig[off..off + 4]);
+            }
+        }
+        // Left half red boosted
+        let mid_left = ((h / 2) * w + w / 4) as usize * 4;
+        assert!(pixels[mid_left] > orig[mid_left] * 2);
+    }
+
+    #[test]
+    #[ignore = "requires GPU adapter"]
+    fn gpu_ancuti_matches_cpu_ancuti() {
+        let w = 130u32; // non-multiple of 16 to exercise boundary & odd pyramid dims
+        let h = 98u32;
+        let mut base_pixels = vec![0u16; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let tx = x as f32 / (w - 1) as f32;
+                let ty = y as f32 / (h - 1) as f32;
+                let wave = ((x as f32 * 0.25).sin() * (y as f32 * 0.2).cos()) * 0.08;
+                base_pixels[off] = ((0.05 + 0.10 * tx + wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 1] = ((0.25 + 0.45 * ty + wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 2] =
+                    ((0.35 + 0.45 * (1.0 - tx) - wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 3] = 65535;
+            }
+        }
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.colour_norm.method = ColourNormMethod::Ancuti;
+        cfg.colour_norm.temporal_smoothing = 0.0;
+        cfg.colour_norm.ancuti.pyramid_levels = 3;
+        cfg.gamma.enabled = true;
+        cfg.gamma.gamma = 1.0;
+
+        let mut cpu_px = base_pixels.clone();
+        let mut gpu_px = base_pixels.clone();
+
+        let mut cpu_pipe = ColourPipeline::new(true).unwrap();
+        let mut gpu_pipe = ColourPipeline::new(false).unwrap();
+
+        cpu_pipe.process_rgba16(&mut cpu_px, w, h, &cfg).unwrap();
+        gpu_pipe.process_rgba16(&mut gpu_px, w, h, &cfg).unwrap();
+
+        for c in 0..3 {
+            let dg = (cpu_pipe.last_gains()[c] - gpu_pipe.last_gains()[c]).abs();
+            assert!(
+                dg < 2e-3,
+                "WB gain mismatch on channel {c}: cpu={:?} vs gpu={:?}",
+                cpu_pipe.last_gains(),
+                gpu_pipe.last_gains()
+            );
+        }
+
+        let mut max_diff = 0.0f32;
+        let mut sum_diff = 0.0f64;
+        let mut count = 0usize;
+        for (c, g) in cpu_px.chunks_exact(4).zip(gpu_px.chunks_exact(4)) {
+            assert_eq!(c[3], g[3], "alpha channel should be preserved");
+            for ch in 0..3 {
+                let d = (c[ch] as f32 - g[ch] as f32).abs() / 65535.0;
+                if d > max_diff {
+                    max_diff = d;
+                }
+                sum_diff += f64::from(d);
+                count += 1;
+            }
+        }
+        let mean_diff = sum_diff / count as f64;
+        assert!(
+            mean_diff < 0.005 && max_diff < 0.025,
+            "GPU vs CPU Ancuti mismatch: mean_diff={mean_diff:.6}, max_diff={max_diff:.6}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GPU adapter"]
+    fn gpu_udcp_matches_cpu_udcp() {
+        let w = 512u32;
+        let h = 384u32;
+        let mut base_pixels = vec![0u16; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let tx = x as f32 / (w - 1) as f32;
+                let ty = y as f32 / (h - 1) as f32;
+                let wave = ((x as f32 * 0.15).sin() * (y as f32 * 0.12).cos()) * 0.06;
+                base_pixels[off] = ((0.06 + 0.12 * tx + wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 1] = ((0.25 + 0.45 * ty + wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 2] =
+                    ((0.35 + 0.45 * (1.0 - tx) - wave).clamp(0.0, 1.0) * 65535.0) as u16;
+                base_pixels[off + 3] = 65535;
+            }
+        }
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.colour_norm.method = ColourNormMethod::Udcp;
+        cfg.colour_norm.dehaze = 0.50;
+        cfg.colour_norm.temporal_smoothing = 0.0;
+        cfg.gamma.enabled = true;
+        cfg.gamma.gamma = 1.0;
+
+        let mut cpu_px = base_pixels.clone();
+        let mut gpu_px = base_pixels.clone();
+
+        let mut cpu_pipe = ColourPipeline::new(true).unwrap();
+        let mut gpu_pipe = ColourPipeline::new(false).unwrap();
+
+        cpu_pipe.process_rgba16(&mut cpu_px, w, h, &cfg).unwrap();
+        gpu_pipe.process_rgba16(&mut gpu_px, w, h, &cfg).unwrap();
+
+        let mut max_diff = 0.0f32;
+        let mut sum_diff = 0.0f64;
+        let mut count = 0usize;
+        for (c, g) in cpu_px.chunks_exact(4).zip(gpu_px.chunks_exact(4)) {
+            assert_eq!(c[3], g[3], "alpha channel should be preserved");
+            for ch in 0..3 {
+                let d = (c[ch] as f32 - g[ch] as f32).abs() / 65535.0;
+                if d > max_diff {
+                    max_diff = d;
+                }
+                sum_diff += f64::from(d);
+                count += 1;
+            }
+        }
+        let mean_diff = sum_diff / count as f64;
+        assert!(
+            mean_diff < 0.005 && max_diff < 0.015,
+            "GPU vs CPU UDCP mismatch: mean_diff={mean_diff:.6}, max_diff={max_diff:.6}"
+        );
     }
 }

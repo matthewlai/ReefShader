@@ -1,7 +1,9 @@
 pub mod ancuti;
+mod ancuti_gpu;
 pub mod colour;
 pub mod config;
 pub mod dehaze;
+mod dehaze_gpu;
 pub mod error;
 pub mod gpu;
 pub mod lut;
