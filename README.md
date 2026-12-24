@@ -6,6 +6,8 @@ Making action camera dive videos look good is hard. This app makes it easier by 
 
 Currently MacOS-only, and requires command line build.
 
+![UI Screenshot](doc/images/screenshot.jpg)
+
 ## Colour Correction
 
 Colour correction and haze removal using Acuti Fusion or Underwater Dark Channel Prior + Histogram stretching. See [THEORY.md](doc/THEORY.md) for more details. Acuti Fusion is a very sophisticated colour corrector that gets much better results in tricky shots compared to histogram-stretching methods used by basic colour correcting apps.
