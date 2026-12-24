@@ -251,6 +251,12 @@ impl PreviewSession {
         &self.metadata
     }
 
+    /// Drop any cached `DiveLog` and overlay renderer so the next frame reloads from disk.
+    pub fn invalidate_dive_log_cache(&mut self) {
+        self.dive_log_cache = None;
+        self.overlay_cache = None;
+    }
+
     pub fn current_time_secs(&self) -> f64 {
         self.cached_frame
             .as_ref()
@@ -525,7 +531,7 @@ impl PreviewSession {
         if config.dive_overlay.enabled {
             let log_dir = config.dive_overlay.dive_log_dir.as_deref().ok_or_else(|| {
                 ReefShaderError::Message(
-                    "Dive overlay is enabled, but no Subsurface dive log directory was configured"
+                    "Dive overlay is enabled, but no Subsurface dive log is loaded. Enter your Subsurface Cloud credentials and press Load Dives."
                         .to_string(),
                 )
             })?;

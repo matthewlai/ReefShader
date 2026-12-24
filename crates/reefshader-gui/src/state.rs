@@ -104,7 +104,7 @@ pub fn build_processing_config(look: &ClipLook, global: &GlobalExportConfig) -> 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiveMatchStatus {
-    /// Dive overlay is disabled or no Subsurface log folder is configured.
+    /// Dive overlay is disabled or no Subsurface dive log has been loaded.
     NotConfigured,
     /// Background worker is currently checking this clip against the dive log.
     Checking,
@@ -157,6 +157,8 @@ pub struct PersistedState {
     pub global_export: GlobalExportConfig,
     #[serde(default)]
     pub clip_looks: HashMap<PathBuf, ClipLook>,
+    #[serde(default)]
+    pub subsurface_email: String,
     pub preview_mode: PreviewMode,
     pub split_position: f32,
 }
@@ -168,6 +170,7 @@ impl Default for PersistedState {
             output_dir: "processed/".to_string(),
             global_export: GlobalExportConfig::default(),
             clip_looks: HashMap::new(),
+            subsurface_email: String::new(),
             preview_mode: PreviewMode::Processed,
             split_position: 0.5,
         }

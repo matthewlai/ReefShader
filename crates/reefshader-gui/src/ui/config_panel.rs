@@ -14,6 +14,15 @@ pub struct ConfigPanelActions {
     pub preview_changed: bool,
     pub analyze_current_frame: bool,
     pub apply_look_to_checked: bool,
+    pub load_dives: bool,
+}
+
+pub struct SubsurfaceCloudState<'a> {
+    pub email: &'a mut String,
+    pub password: &'a mut String,
+    pub syncing: bool,
+    pub status: Option<&'a str>,
+    pub error: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +49,7 @@ pub fn show_config_panel(
     ui: &mut Ui,
     mut clip_look: Option<&mut ClipLook>,
     global_export: &mut GlobalExportConfig,
+    subsurface_cloud: SubsurfaceCloudState<'_>,
     available_encoders: &[EncoderInfo],
     available_fonts: &[String],
     detected_colour_profile: Option<DetectedColourProfile>,
@@ -51,6 +61,7 @@ pub fn show_config_panel(
     let mut preview_changed = false;
     let mut analyze_current_frame = false;
     let mut apply_look_to_checked = false;
+    let mut load_dives = false;
 
     let has_clip = clip_look.is_some();
 
@@ -741,7 +752,9 @@ pub fn show_config_panel(
                             .on_hover_text("Reset scaling, output mode, and encoding settings")
                             .clicked()
                         {
+                            let managed_log_dir = global_export.dive_overlay.dive_log_dir.clone();
                             *global_export = GlobalExportConfig::default();
+                            global_export.dive_overlay.dive_log_dir = managed_log_dir;
                             preview_changed = true;
                         }
                     });
@@ -853,35 +866,75 @@ pub fn show_config_panel(
                     ui.add_enabled_ui(global_export.dive_overlay.enabled, |ui| {
                         ui.add_space(4.0);
 
-                        // Subsurface log directory
-                        ui.horizontal(|ui| {
-                            ui.label("Subsurface Log:");
-                            let label = global_export
-                                .dive_overlay
-                                .dive_log_dir
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "Not selected".to_string());
-                            ui.label(RichText::new(label).small().weak());
+                        // Subsurface Cloud credentials & sync
+                        ui.label(RichText::new("Subsurface Cloud").small().strong());
+                        ui.add_space(2.0);
+                        ui.add_enabled_ui(!subsurface_cloud.syncing, |ui| {
+                            egui::Grid::new("subsurface_cloud_grid")
+                                .num_columns(2)
+                                .spacing([6.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Email");
+                                    ui.add(
+                                        egui::TextEdit::singleline(subsurface_cloud.email)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("you@example.com"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Password");
+                                    ui.add(
+                                        egui::TextEdit::singleline(subsurface_cloud.password)
+                                            .password(true)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Subsurface Cloud password"),
+                                    );
+                                    ui.end_row();
+                                });
                         });
+
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui.small_button("Browse Folder…").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Select Subsurface Dive Log Directory")
-                                    .pick_folder()
-                                {
-                                    global_export.dive_overlay.dive_log_dir = Some(path);
-                                    preview_changed = true;
-                                }
-                            }
-                            if global_export.dive_overlay.dive_log_dir.is_some()
-                                && ui.small_button("Clear").clicked()
+                            let can_sync = !subsurface_cloud.syncing
+                                && !subsurface_cloud.email.trim().is_empty()
+                                && !subsurface_cloud.password.is_empty();
+                            let btn_label = if subsurface_cloud.syncing {
+                                "Syncing…"
+                            } else {
+                                "Load Dives"
+                            };
+                            if ui
+                                .add_enabled(can_sync, egui::Button::new(btn_label).small())
+                                .on_hover_text(
+                                    "Clone or pull your Subsurface Cloud dive log into the local cache",
+                                )
+                                .clicked()
                             {
-                                global_export.dive_overlay.dive_log_dir = None;
-                                preview_changed = true;
+                                load_dives = true;
+                            }
+                            if subsurface_cloud.syncing {
+                                ui.spinner();
                             }
                         });
+
+                        if let Some(err) = subsurface_cloud.error {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(230, 120, 100)),
+                            );
+                        } else if let Some(status) = subsurface_cloud.status {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(status).small().weak());
+                        } else {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Press Load Dives to sync from Subsurface Cloud.")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
 
                         ui.add_space(4.0);
 
@@ -1106,6 +1159,7 @@ pub fn show_config_panel(
         preview_changed,
         analyze_current_frame,
         apply_look_to_checked,
+        load_dives,
     }
 }
 

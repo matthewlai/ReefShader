@@ -6,5 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+directories.workspace = true
+git2.workspace = true
 serde.workspace = true
 thiserror.workspace = true

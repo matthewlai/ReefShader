@@ -65,17 +65,36 @@ fn stream_frame_rate(
     stream: &ffmpeg_next::Stream,
     path: &Path,
 ) -> Result<ffmpeg_next::Rational> {
-    let rate = stream.avg_frame_rate();
-    if rate.numerator() > 0 && rate.denominator() > 0 {
-        Ok(rate)
-    } else {
-        Err(ReefShaderError::Message(format!(
-            "Could not determine valid frame rate for {} (got {}/{})",
-            path.display(),
-            rate.numerator(),
-            rate.denominator()
-        )))
+    let avg = stream.avg_frame_rate();
+    let real = stream.rate();
+    let avg_valid = avg.numerator() > 0 && avg.denominator() > 0;
+    let real_valid = real.numerator() > 0 && real.denominator() > 0;
+
+    if avg_valid && real_valid {
+        let avg_fps = f64::from(avg.numerator()) / f64::from(avg.denominator());
+        let real_fps = f64::from(real.numerator()) / f64::from(real.denominator());
+        // Prefer the canonical r_frame_rate when it agrees closely with avg_frame_rate
+        // (avoids noisy container ratios like 8875/177 when the nominal rate is 50/1).
+        if real_fps <= 1000.0 && (real_fps - avg_fps).abs() / avg_fps < 0.02 {
+            return Ok(real);
+        }
+        return Ok(avg);
     }
+    if avg_valid {
+        return Ok(avg);
+    }
+    if real_valid {
+        return Ok(real);
+    }
+
+    Err(ReefShaderError::Message(format!(
+        "Could not determine valid frame rate for {} (avg {}/{}, r_frame_rate {}/{})",
+        path.display(),
+        avg.numerator(),
+        avg.denominator(),
+        real.numerator(),
+        real.denominator()
+    )))
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -692,6 +711,8 @@ pub fn transcode_video_with_progress(
 
             let mut ost = octx.add_stream(encoder::find_by_name(&name))?;
             ost.set_parameters(&opened_enc);
+            ost.set_time_base(enc_time_base);
+            ost.set_avg_frame_rate(fps_rational);
             if name.contains("hevc") || name.contains("265") {
                 unsafe {
                     (*ost.parameters().as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1");
@@ -819,6 +840,9 @@ pub fn transcode_video_with_progress(
         let mut encoded = Packet::empty();
         while enc.receive_packet(&mut encoded).is_ok() {
             encoded.set_stream(out_video_idx);
+            if encoded.duration() <= 0 {
+                encoded.set_duration(1);
+            }
             encoded.rescale_ts(enc_time_base, out_video_tb);
             encoded.write_interleaved(octx)?;
         }
@@ -960,6 +984,9 @@ pub fn transcode_video_with_progress(
             last_pts = Some(pts);
 
             yuv_frame.set_pts(Some(pts));
+            unsafe {
+                (*yuv_frame.as_mut_ptr()).duration = 1;
+            }
             yuv_frame.set_kind(picture::Type::None);
 
             enc.send_frame(&yuv_frame)?;
@@ -1279,5 +1306,210 @@ mod tests {
             detect_dji_colour_profile_from_djmd(&dlogm_pkt),
             Some(DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM))
         );
+    }
+
+    /// Extracts `(sample_count, sample_delta)` entries from the `stts` atom of the MP4 `vide` track.
+    fn mp4_video_stts_entries(path: &std::path::Path) -> Vec<(u32, u32)> {
+        fn find_box<'a>(data: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+            let mut pos = 0;
+            while pos + 8 <= data.len() {
+                let mut size =
+                    u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                let tag = &data[pos + 4..pos + 8];
+                let mut hdr = 8;
+                if size == 1 {
+                    size = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
+                    hdr = 16;
+                } else if size == 0 {
+                    size = data.len() - pos;
+                }
+                if size < hdr || pos + size > data.len() {
+                    break;
+                }
+                if tag == target {
+                    return Some(&data[pos + hdr..pos + size]);
+                }
+                pos += size;
+            }
+            None
+        }
+
+        let bytes = std::fs::read(path).unwrap();
+        let moov = find_box(&bytes, b"moov").expect("missing moov atom");
+        let mut pos = 0;
+        while pos + 8 <= moov.len() {
+            let mut size = u32::from_be_bytes(moov[pos..pos + 4].try_into().unwrap()) as usize;
+            let tag = &moov[pos + 4..pos + 8];
+            let mut hdr = 8;
+            if size == 1 {
+                size = u64::from_be_bytes(moov[pos + 8..pos + 16].try_into().unwrap()) as usize;
+                hdr = 16;
+            } else if size == 0 {
+                size = moov.len() - pos;
+            }
+            if tag == b"trak" {
+                let trak = &moov[pos + hdr..pos + size];
+                if let Some(mdia) = find_box(trak, b"mdia") {
+                    if let Some(hdlr) = find_box(mdia, b"hdlr") {
+                        if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
+                            let minf = find_box(mdia, b"minf").expect("missing minf");
+                            let stbl = find_box(minf, b"stbl").expect("missing stbl");
+                            let stts = find_box(stbl, b"stts").expect("missing stts");
+                            let count = u32::from_be_bytes(stts[4..8].try_into().unwrap()) as usize;
+                            let mut entries = Vec::with_capacity(count);
+                            for i in 0..count {
+                                let off = 8 + i * 8;
+                                let n = u32::from_be_bytes(stts[off..off + 4].try_into().unwrap());
+                                let d =
+                                    u32::from_be_bytes(stts[off + 4..off + 8].try_into().unwrap());
+                                entries.push((n, d));
+                            }
+                            return entries;
+                        }
+                    }
+                }
+            }
+            pos += size;
+        }
+        panic!("no vide track found in {}", path.display());
+    }
+
+    fn assert_strictly_cfr_mp4(
+        path: &std::path::Path,
+        expected_fps: ffmpeg_next::Rational,
+        expected_frames: usize,
+    ) {
+        let stts = mp4_video_stts_entries(path);
+        assert_eq!(
+            stts.len(),
+            1,
+            "expected single constant stts entry (CFR) in {}, got {:?}",
+            path.display(),
+            stts
+        );
+        assert_eq!(stts[0].0 as usize, expected_frames);
+        assert!(stts[0].1 > 0, "stts sample delta must be > 0");
+
+        let mut ictx = ffmpeg_next::format::input(path).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .unwrap();
+        let video_idx = stream.index();
+        assert_eq!(stream.avg_frame_rate(), expected_fps);
+        assert_eq!(stream.rate(), expected_fps);
+
+        let mut durations = Vec::new();
+        for (s, pkt) in ictx.packets() {
+            if s.index() == video_idx {
+                durations.push(pkt.duration());
+            }
+        }
+        assert_eq!(durations.len(), expected_frames);
+        assert!(
+            durations.iter().all(|&d| d == durations[0] && d > 0),
+            "expected uniform positive packet durations, got {:?}",
+            durations
+        );
+    }
+
+    fn generate_synthetic_cfr_mp4(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        fps: ffmpeg_next::Rational,
+        num_frames: usize,
+    ) {
+        use ffmpeg_next::{Packet, encoder, format, frame};
+
+        let mut octx = format::output(path).unwrap();
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let enc_tb = fps.invert();
+        let (name, mut enc) = super::open_video_encoder(
+            Some("libx264"),
+            width,
+            height,
+            fps,
+            enc_tb,
+            2,
+            global_header,
+        )
+        .unwrap();
+        let mut ost = octx.add_stream(encoder::find_by_name(&name)).unwrap();
+        ost.set_parameters(&enc);
+        ost.set_time_base(enc_tb);
+        ost.set_avg_frame_rate(fps);
+        octx.write_header().unwrap();
+        let out_tb = octx.stream(0).unwrap().time_base();
+
+        let mut yuv = frame::Video::new(format::Pixel::YUV420P, width, height);
+        for i in 0..num_frames {
+            yuv.data_mut(0).fill(((i * 11) % 200 + 20) as u8);
+            yuv.data_mut(1).fill(128);
+            yuv.data_mut(2).fill(128);
+            yuv.set_pts(Some(i as i64));
+            unsafe {
+                (*yuv.as_mut_ptr()).duration = 1;
+            }
+            enc.send_frame(&yuv).unwrap();
+            let mut pkt = Packet::empty();
+            while enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(0);
+                if pkt.duration() <= 0 {
+                    pkt.set_duration(1);
+                }
+                pkt.rescale_ts(enc_tb, out_tb);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+        }
+        enc.send_eof().unwrap();
+        let mut pkt = Packet::empty();
+        while enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(0);
+            if pkt.duration() <= 0 {
+                pkt.set_duration(1);
+            }
+            pkt.rescale_ts(enc_tb, out_tb);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn transcode_preserves_strict_cfr_for_integer_and_ntsc_frame_rates() {
+        init_ffmpeg().unwrap();
+
+        // 1. 50 fps DJI input using default encoder (exercises VideoToolbox on macOS).
+        let out_50 = std::env::temp_dir().join("reefshader_test_cfr_50fps.mp4");
+        let _ = std::fs::remove_file(&out_50);
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gyroflow.enabled = false;
+        cfg.scaling.enabled = true;
+        cfg.scaling.width = Some(160);
+        let summary_50 = process_video(&test_file("wobbegong.mp4"), &out_50, &cfg).unwrap();
+        assert_strictly_cfr_mp4(
+            &out_50,
+            ffmpeg_next::Rational(50, 1),
+            summary_50.frames_processed,
+        );
+        let _ = std::fs::remove_file(&out_50);
+
+        // 2. 59.94 fps (60000/1001) NTSC input — previously produced alternating 1501/1502 stts
+        //    durations under the 1/90000 default timescale.
+        let in_5994 = std::env::temp_dir().join("reefshader_test_cfr_5994_in.mp4");
+        let out_5994 = std::env::temp_dir().join("reefshader_test_cfr_5994_out.mp4");
+        let _ = std::fs::remove_file(&in_5994);
+        let _ = std::fs::remove_file(&out_5994);
+        let fps_5994 = ffmpeg_next::Rational(60000, 1001);
+        generate_synthetic_cfr_mp4(&in_5994, 160, 120, fps_5994, 30);
+
+        let mut cfg_5994 = ProcessingConfig::default();
+        cfg_5994.force_cpu = true;
+        cfg_5994.gyroflow.enabled = false;
+        let summary_5994 = process_video(&in_5994, &out_5994, &cfg_5994).unwrap();
+        assert_strictly_cfr_mp4(&out_5994, fps_5994, summary_5994.frames_processed);
+        let _ = std::fs::remove_file(&in_5994);
+        let _ = std::fs::remove_file(&out_5994);
     }
 }

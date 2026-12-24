@@ -17,11 +17,13 @@ use reefshader_core::video::{EncoderInfo, VideoMetadata, available_encoders};
 
 const PREFETCH_BUFFER_FRAMES: usize = 4;
 
+use crate::credentials::{load_subsurface_password, save_subsurface_password};
 use crate::state::{
     ClipLook, DiveMatchStatus, FileEntry, FileStatus, GlobalExportConfig, PersistedState,
     PreviewMode, STORAGE_KEY, build_processing_config, collect_videos_in_dir, common_path_prefix,
     is_supported_video, resolve_output_path,
 };
+use crate::ui::config_panel::SubsurfaceCloudState;
 use crate::ui::preview_panel::BatchProgressView;
 use crate::worker::{WorkerCommand, WorkerEvent, WorkerHandle};
 
@@ -71,6 +73,12 @@ pub struct ReefShaderApp {
     status_message: Option<String>,
     batch: Option<BatchRuntime>,
     last_dive_match_key: Option<(Option<PathBuf>, i32, i32, i64)>,
+
+    subsurface_email: String,
+    subsurface_password: String,
+    subsurface_syncing: bool,
+    subsurface_status: Option<String>,
+    subsurface_error: Option<String>,
 }
 
 impl ReefShaderApp {
@@ -102,6 +110,46 @@ impl ReefShaderApp {
         let encoders = available_encoders();
         let fonts = available_overlay_fonts();
 
+        let subsurface_email = persisted.subsurface_email;
+        let mut subsurface_password = String::new();
+        let mut subsurface_status = None;
+        let mut subsurface_error = None;
+        let mut global_export = persisted.global_export;
+        // Local repo storage is managed exclusively by the application cache.
+        global_export.dive_overlay.dive_log_dir = None;
+
+        if !subsurface_email.trim().is_empty() {
+            match load_subsurface_password(&subsurface_email) {
+                Ok(Some(pw)) => subsurface_password = pw,
+                Ok(None) => {}
+                Err(err) => subsurface_error = Some(err),
+            }
+
+            match reefshader_dive::existing_cloud_cache_dir(&subsurface_email) {
+                Ok(Some(cache_dir)) => match reefshader_dive::DiveLog::load_dir(&cache_dir) {
+                    Ok(log) => {
+                        let count = log.dives.len();
+                        subsurface_status = Some(format!(
+                            "Cached: {count} dive{}",
+                            if count == 1 { "" } else { "s" }
+                        ));
+                        global_export.dive_overlay.dive_log_dir = Some(cache_dir);
+                    }
+                    Err(err) => {
+                        subsurface_error = Some(format!(
+                            "Cached dive log could not be read ({err}); press Load Dives to re-sync."
+                        ));
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    if subsurface_error.is_none() {
+                        subsurface_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
         let mut app = Self {
             worker,
             available_encoders: encoders,
@@ -109,7 +157,7 @@ impl ReefShaderApp {
             files,
             active_index: None,
             output_dir: persisted.output_dir,
-            global_export: persisted.global_export,
+            global_export,
             preview_mode: persisted.preview_mode,
             split_position: persisted.split_position.clamp(0.02, 0.98),
             metadata: None,
@@ -133,6 +181,11 @@ impl ReefShaderApp {
             status_message: None,
             batch: None,
             last_dive_match_key: None,
+            subsurface_email,
+            subsurface_password,
+            subsurface_syncing: false,
+            subsurface_status,
+            subsurface_error,
         };
 
         if !app.files.is_empty() {
@@ -554,6 +607,26 @@ impl ReefShaderApp {
                         }
                     }
                 }
+                WorkerEvent::SubsurfaceSynced { result } => {
+                    self.subsurface_syncing = false;
+                    match result {
+                        Ok(sync_res) => {
+                            let count = sync_res.dive_count;
+                            self.subsurface_error = None;
+                            self.subsurface_status = Some(format!(
+                                "Loaded {count} dive{}",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                            self.global_export.dive_overlay.dive_log_dir = Some(sync_res.repo_dir);
+                            self.refresh_dive_matches();
+                            self.request_reprocess();
+                        }
+                        Err(err) => {
+                            self.subsurface_status = None;
+                            self.subsurface_error = Some(err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -661,6 +734,7 @@ impl eframe::App for ReefShaderApp {
             output_dir: self.output_dir.clone(),
             global_export: self.global_export.clone(),
             clip_looks,
+            subsurface_email: self.subsurface_email.clone(),
             preview_mode: self.preview_mode,
             split_position: self.split_position,
         };
@@ -753,6 +827,13 @@ impl eframe::App for ReefShaderApp {
                     ui,
                     active_look,
                     &mut self.global_export,
+                    SubsurfaceCloudState {
+                        email: &mut self.subsurface_email,
+                        password: &mut self.subsurface_password,
+                        syncing: self.subsurface_syncing,
+                        status: self.subsurface_status.as_deref(),
+                        error: self.subsurface_error.as_deref(),
+                    },
                     &self.available_encoders,
                     &self.available_fonts,
                     self.metadata.as_ref().map(|m| m.detected_colour_profile),
@@ -840,6 +921,21 @@ impl eframe::App for ReefShaderApp {
             }
         } else if config_actions.preview_changed {
             self.request_reprocess();
+        }
+        if config_actions.load_dives && !self.subsurface_syncing && !is_exporting {
+            self.subsurface_error = None;
+            if let Err(err) =
+                save_subsurface_password(&self.subsurface_email, &self.subsurface_password)
+            {
+                log::warn!("{err}");
+                self.error_message = Some(err);
+            }
+            self.subsurface_syncing = true;
+            self.subsurface_status = Some("Syncing Subsurface Cloud…".to_string());
+            self.worker.send(WorkerCommand::SyncSubsurfaceCloud {
+                email: self.subsurface_email.clone(),
+                password: self.subsurface_password.clone(),
+            });
         }
         if config_actions.apply_look_to_checked {
             if let Some(src_look) = self

@@ -484,7 +484,7 @@ impl DiveOverlayRenderer {
     ) -> Result<Self> {
         let log_dir = config.dive_log_dir.as_deref().ok_or_else(|| {
             ReefShaderError::Message(
-                "Dive overlay is enabled, but no Subsurface dive log directory was configured"
+                "Dive overlay is enabled, but no Subsurface dive log is loaded. Enter your Subsurface Cloud credentials and press Load Dives."
                     .to_string(),
             )
         })?;

@@ -1,3 +1,4 @@
+mod credentials;
 mod state;
 mod ui;
 mod worker;

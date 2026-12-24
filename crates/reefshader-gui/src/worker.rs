@@ -13,6 +13,7 @@ use reefshader_core::preview::{PreviewFrame, PreviewSession, export_snapshot_jpe
 use reefshader_core::video::{
     ProcessSummary, TranscodeProgress, VideoMetadata, probe_creation_time,
 };
+use reefshader_dive::{CloudSyncResult, sync_subsurface_cloud};
 
 use crate::state::DiveMatchStatus;
 
@@ -61,6 +62,10 @@ pub enum WorkerCommand {
         paths: Vec<PathBuf>,
         config: DiveOverlayConfig,
     },
+    SyncSubsurfaceCloud {
+        email: String,
+        password: String,
+    },
     Shutdown,
 }
 
@@ -99,6 +104,9 @@ pub enum WorkerEvent {
     },
     DiveMatchesChecked {
         results: Vec<(PathBuf, DiveMatchStatus)>,
+    },
+    SubsurfaceSynced {
+        result: Result<CloudSyncResult, String>,
     },
 }
 
@@ -690,6 +698,32 @@ fn handle_command(
                 results.push((path, status));
             }
             send_event(evt_tx, ctx, WorkerEvent::DiveMatchesChecked { results });
+        }
+        WorkerCommand::SyncSubsurfaceCloud { email, password } => {
+            match sync_subsurface_cloud(&email, &password) {
+                Ok(sync_result) => {
+                    *dive_log_cache = None;
+                    if let Some(sess) = session.as_mut() {
+                        sess.invalidate_dive_log_cache();
+                    }
+                    send_event(
+                        evt_tx,
+                        ctx,
+                        WorkerEvent::SubsurfaceSynced {
+                            result: Ok(sync_result),
+                        },
+                    );
+                }
+                Err(err) => {
+                    send_event(
+                        evt_tx,
+                        ctx,
+                        WorkerEvent::SubsurfaceSynced {
+                            result: Err(err.to_string()),
+                        },
+                    );
+                }
+            }
         }
         WorkerCommand::Shutdown => {}
     }

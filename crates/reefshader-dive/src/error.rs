@@ -39,6 +39,9 @@ pub enum DiveError {
         target: NaiveDateTime,
         nearest_summary: String,
     },
+
+    #[error("Subsurface Cloud sync failed: {0}")]
+    Cloud(String),
 }
 
 pub type Result<T> = std::result::Result<T, DiveError>;
