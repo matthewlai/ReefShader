@@ -2,13 +2,15 @@
 
 ## Problem 1: Colour Correction
 
-The most obvious problem with dive videos straight out of the camera is the heavy green/blue tint, as a result of water having [almost 10x higher attenuation coefficient for red than green and 100x compared to blue](https://en.wikipedia.org/wiki/Electromagnetic_absorption_by_water#/media/File:Absorption_coefficient_of_water.svg). Therefore, the deeper we go, assuming no complementary lighting, the less red there will be in the illumination, which also means much less red being reflected by objects, to be captured by our camera.
+![Water absorption coefficient by wavelength](doc/images/water_absorption.jpg)
+
+The most obvious problem with dive videos straight out of the camera is the heavy green/blue tint, as a result of water having [almost 10x higher attenuation coefficient for red than green and 100x compared to blue](https://en.wikipedia.org/wiki/Electromagnetic_absorption_by_water) (see above). Therefore, the deeper we go, the less red there will be in the illumination, which also means much less red being reflected by objects, to be captured by our camera.
 
 The second problem with shooting underwater is that there is a lot of (often literal) shit floating around in the ocean. This creates a haze effect that is similar to fog on land, where distant objects look less sharp and get elevated base level diffuse brightness (aka look foggy).
 
-While the problems are easy to understand, the correct solution is much less clear, and naive solutions tend to have really bad failure cases.
+While the problems are easy to understand, the correct solution is much less clear, and naive solutions tend to have really bad failure modes.
 
-As a concrete example, let's consider a scene with the follow RGB ranges:
+As a concrete example, the RGB ranges of an image may look like this:
 
 R: [0.05, 0.1]
 
@@ -18,11 +20,17 @@ B: [0.1, 1.0]
 
 The low end not being at 0.0 is due to the haze, and the high end for red not being at 1.0 is due to red attenuation. This would be a shot where the entire scene is at some distance from the camera.
 
+We have two methods implemented.
+
 ### Solution 1: Histogram Stretching + Dark Channel Prior
+
+The first solution is based on histogram stretching and dark channel priors. 
+
+This combination has the advantage of being very fast, and works reasonably well for shallower single depth shots.
 
 #### Histogram Stretching
 
-Since the problem is the lack of red, the obvious solution is to just amplify red. This is basically how auto white-balance works with the grey world assumption on land (typical scenes average to grey, so if they instead average to something not grey, we can adjust colour gains to make it grey), and it works pretty well.
+Since the problem is the lack of red, the obvious solution is to just amplify red. This is basically how auto white-balance works on land, based on the *grey world assumption*  (typical scenes average to grey, so if they instead average to something not grey, we can adjust channel gains to make it grey), and it works pretty well.
 
 Under water, this works reasonably well for shallow shots of the seabed, where the entire scene is at the same distance from the camera. However, in deeper scenes where there is barely any red at all, this would require an extremely high gain for red, and we get amplified sensor noise instead (red speckles). At the end of the day, we can't recover information that isn't there. Similarly, if the scene has different depths (eg an angled shot of the seabed, or a shot that is half seabed and half open ocean), we would still get the green tint and the haze in the parts far away from the camera, since our histogram analysis is global.
 
@@ -32,8 +40,6 @@ This class of dehazing techniques were introduced by He et al. 2010 [1], origina
 
 It requires some adaptation to work under water, because we will always have very low red simply because red can't go that deep. The obvious adaptation is to only use green and blue, and this was explored in Drews et al. 2013 [2] and Drews et al. 2016 [3]. This is the variant that we have implemented as one of the options in ReefShader.
 
-This combination has the advantage of being very fast, and works reasonably well for shallower single depth shots.
-
 TODO: There is also a red channel prior variant where the red channel is inverted. This has not been implemented.
 
 ### Solution 2: Acusti Fusion (2018)
@@ -41,7 +47,7 @@ TODO: There is also a red channel prior variant where the red channel is inverte
 We have also implemented a newer and much more complex algorithm that tries to fix both the red attenuation and the haze in one go. This was introduced by Ancuti et al. 2018 [4].
 
 This algorithm has multiple stages:
-1. **Compensate red using green.** The idea being that if a pixel has very low red, and the scene has very low red on average (so it's not just this pixel not being red), we add some of the green channel value to red. This is a bit counter-intuitive, but I believe this is basically another variant of the grey world assumption (if a pixel has high green, it's also more likely to have high red, since it's more likely to be bright in general). I am a bit skeptical of this reasoning, but empirically it seems to work pretty well.
+1. **Compensate red using green.** The idea being that if a pixel has very low red, and the scene has very low red on average (so it's not just this pixel not being red in a scene with plenty of red light), we add some of the green channel value to red. This is a bit counter-intuitive, but I believe this is basically another variant of the grey world assumption (if a pixel has high green, it's also more likely to have high red, since it's more likely to be bright in general). I am a bit skeptical of this reasoning, but empirically it seems to work pretty well.
 2. **Generate two enhanced images.** One that is sharpened, and one with increased contrast (these are configurable in ReefShader). The motivation being that the sharpening helps with counteracting scattering caused by shit in the water, and the increasing contrast helps with dehazing (making shadows darker).
 3. **Generate three(!) heuristic maps to try to determine which version is better for each part of the image.** The first map measures edges and fine texture (detecting regions with complex edges, which would make the sharpened version preferred). The second map measures saliency (which parts of the image stands out). The third map measures saturation.
 4. **Use the three maps to merge the two enhance images.** The three maps tell the algorithm which of the high contrast vs high sharpness images to use for each pixel, and they are blended together using that, with Gaussian/Laplacian pyramid fusion (which, from what I have read, makes the merged image look more natural - I am not familiar with this technique).

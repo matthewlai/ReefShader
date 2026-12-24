@@ -18,7 +18,7 @@ As long as you shoot with in-camera stabilisation off, but still recording motio
 
 [THEORY.md](doc/THEORY.md) has more details.
 
-## Subsurface Cloud Integration
+## Subsurface Cloud Telemetry Overlay
 
 We can overlay dive site names, depth, time, etc (others like deco status can be easily added if there is demand) onto the video, by cross-referencing Subsurface Cloud. You must upload your dive profiles to Subsurface Cloud for this to work.
 
@@ -38,14 +38,17 @@ I personally use and recommend the following:
 * **But** record with motion data. How to do that [depends on your camera](https://docs.gyroflow.xyz/app/getting-started/supported-cameras)
 * Highest resolution to allow for zooming/cropping
 * 50/60 FPS to reduce maximum shutter time. 25/30 FPS will often result in the camera using a long shutter time and more motion blur, which looks weird with stabilisation
-* Use a flat/log profile for better colour correction headroom, since underwater videos require extreme colour correction. If it's not DJI, let me know what it is and I can try implementing it, if the log transfer function is documented/known.
+* Use a 10-bit flat/log profile for better colour correction headroom, since underwater videos require extreme colour correction. If it's not DJI, let me know what it is and I can try implementing it, if the log transfer function is documented/known
+
+Currently only DJI Osmo Action 6 has been extensively tested. Osmo Action 4 and 5 should also work. For GoPros, I should be able to add and test support if someone can send me some footage with motion data and HyperSmooth turned off.
+
+If you are buying a new action camera, I recommend DJI, as they have better low light performance than GoPro, which is really important for diving videos.
 
 ## Workspace Layout
 
 - `crates/reefshader-core`: Core processing pipeline (`wgpu` compute shaders, `gyroflow-core` stabilization, FFmpeg video I/O, interactive preview).
 - `crates/reefshader-cli`: Command-line interface (`reefshader`).
-- `crates/reefshader-gui`: Desktop GUI (`reefshader-gui`, built with `eframe`/`egui`).
-- `legacy/`: Original Python / JAX / PySide6 prototype.
+- `crates/reefshader-gui`: Desktop GUI.
 
 ## Building (macOS)
 
