@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::colour::ColourPipeline;
-use crate::config::{DiveOverlayConfig, FixedColourNorm, GyroflowConfig, ProcessingConfig};
+use crate::config::{
+    AspectRatio, DiveOverlayConfig, FixedColourNorm, GyroflowConfig, ProcessingConfig,
+};
+use crate::crop::{CropRect, compute_crop_rect, crop_and_resize_rgba16};
 use crate::error::{ReefShaderError, Result};
-use crate::overlay::DiveOverlayRenderer;
+use crate::overlay::{DiveOverlayRenderer, RenderedOverlay};
 use crate::stabilize::Stabilizer;
 use crate::video::{VideoMetadata, compute_output_dimensions, probe_video};
 
@@ -14,6 +17,8 @@ pub struct PreviewFrame {
     pub height: u32,
     pub processed_rgba8: Vec<u8>,
     pub original_rgba8: Vec<u8>,
+    pub overlay: Option<RenderedOverlay>,
+    pub crop_rect: CropRect,
     pub frame_time_secs: f64,
     pub frame_index: usize,
     pub process_ms: f64,
@@ -36,53 +41,30 @@ fn compute_preview_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) ->
     (w.min(src_w.max(2)), h.min(src_h.max(2)))
 }
 
-fn resize_rgba16(
-    src: &[u16],
+fn compute_overlay_preview_dimensions(
     src_w: u32,
     src_h: u32,
-    dst: &mut Vec<u16>,
-    dst_w: u32,
-    dst_h: u32,
-) {
-    let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
-    dst.resize(dst_len, 0);
-    if src_w == dst_w && src_h == dst_h {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let scale_x = sw as f32 / dw as f32;
-    let scale_y = sh as f32 / dh as f32;
-
-    for y in 0..dh {
-        let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        let row0 = y0 * sw * 4;
-        let row1 = y1 * sw * 4;
-        let dst_row = y * dw * 4;
-        for x in 0..dw {
-            let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-
-            let p00 = row0 + x0 * 4;
-            let p10 = row0 + x1 * 4;
-            let p01 = row1 + x0 * 4;
-            let p11 = row1 + x1 * 4;
-            let d_off = dst_row + x * 4;
-            for c in 0..4 {
-                let top = src[p00 + c] as f32 + (src[p10 + c] as f32 - src[p00 + c] as f32) * wx;
-                let bot = src[p01 + c] as f32 + (src[p11 + c] as f32 - src[p01 + c] as f32) * wx;
-                dst[d_off + c] = (top + (bot - top) * wy).round().clamp(0.0, 65535.0) as u16;
-            }
+    aspect_ratio: AspectRatio,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32) {
+    let (nat_w, nat_h) = if let Some(target_aspect) = aspect_ratio.ratio() {
+        let src_aspect = f64::from(src_w) / f64::from(src_h);
+        if src_aspect >= target_aspect {
+            (
+                ((f64::from(src_h) * target_aspect).round() as u32).max(2),
+                src_h.max(2),
+            )
+        } else {
+            (
+                src_w.max(2),
+                ((f64::from(src_w) / target_aspect).round() as u32).max(2),
+            )
         }
-    }
+    } else {
+        (src_w.max(2), src_h.max(2))
+    };
+    compute_preview_dimensions(nat_w, nat_h, max_w, max_h)
 }
 
 fn rgba16_to_rgba8(src: &[u16]) -> Vec<u8> {
@@ -437,6 +419,8 @@ impl PreviewSession {
 
         let (out_w, out_h) =
             compute_preview_dimensions(src_w, src_h, max_preview_size.0, max_preview_size.1);
+        let crop_rect =
+            compute_crop_rect(src_w, src_h, config.output.aspect_ratio, &config.crop)?;
 
         if !streaming {
             pipeline.reset_temporal_state();
@@ -447,7 +431,9 @@ impl PreviewSession {
 
         let lens_profile_name = if config.gyroflow.enabled {
             let needs_rebuild = match &self.stabilizer {
-                Some(cached) => cached.force_cpu != config.force_cpu || cached.src_size != (src_w, src_h),
+                Some(cached) => {
+                    cached.force_cpu != config.force_cpu || cached.src_size != (src_w, src_h)
+                }
                 None => true,
             };
 
@@ -499,25 +485,27 @@ impl PreviewSession {
             pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
             pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
 
-            resize_rgba16(
+            crop_and_resize_rgba16(
                 &raw.rgba16,
                 src_w,
                 src_h,
+                CropRect::FULL,
                 &mut self.raw_preview_buf,
                 out_w,
                 out_h,
-            );
+            )?;
             cached_stab.stabilizer.lens_profile_name()
         } else {
             let raw = self.cached_frame.as_ref().unwrap();
-            resize_rgba16(
+            crop_and_resize_rgba16(
                 &raw.rgba16,
                 src_w,
                 src_h,
+                CropRect::FULL,
                 &mut self.raw_preview_buf,
                 out_w,
                 out_h,
-            );
+            )?;
             self.out_rgba_buf.resize(self.raw_preview_buf.len(), 0);
             self.out_rgba_buf.copy_from_slice(&self.raw_preview_buf);
 
@@ -528,7 +516,7 @@ impl PreviewSession {
                 .and_then(|s| s.stabilizer.lens_profile_name())
         };
 
-        if config.dive_overlay.enabled {
+        let overlay = if config.dive_overlay.enabled {
             let log_dir = config.dive_overlay.dive_log_dir.as_deref().ok_or_else(|| {
                 ReefShaderError::Message(
                     "Dive overlay is enabled, but no Subsurface dive log is loaded. Enter your Subsurface Cloud credentials and press Load Dives."
@@ -565,14 +553,30 @@ impl PreviewSession {
                 });
             }
             let frame_time_secs = (timestamp_us as f64) / 1_000_000.0;
+            let (ov_w, ov_h) = compute_overlay_preview_dimensions(
+                self.metadata.width,
+                self.metadata.height,
+                config.output.aspect_ratio,
+                max_preview_size.0,
+                max_preview_size.1,
+            );
             self.overlay_cache
                 .as_mut()
                 .unwrap()
                 .renderer
-                .composite_rgba16(&mut self.out_rgba_buf, out_w, out_h, frame_time_secs)?;
+                .render_for_crop(
+                    &self.out_rgba_buf,
+                    out_w,
+                    out_h,
+                    crop_rect,
+                    ov_w,
+                    ov_h,
+                    frame_time_secs,
+                )?
         } else {
             self.overlay_cache = None;
-        }
+            None
+        };
 
         let processed_rgba8 = rgba16_to_rgba8(&self.out_rgba_buf);
         let original_rgba8 = rgba16_to_rgba8(&self.raw_preview_buf);
@@ -582,6 +586,8 @@ impl PreviewSession {
             height: out_h,
             processed_rgba8,
             original_rgba8,
+            overlay,
+            crop_rect,
             frame_time_secs: (timestamp_us as f64) / 1_000_000.0,
             frame_index,
             process_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -711,6 +717,8 @@ pub fn export_snapshot_jpeg(
     let src_w = decoded.width();
     let src_h = decoded.height();
     let frame_index = ((frame_ts_us as f64 / 1_000_000.0) * meta.fps).round() as usize;
+    let crop_rect = compute_crop_rect(src_w, src_h, config.output.aspect_ratio, &config.crop)?;
+    let needs_crop = !crop_rect.is_identity();
 
     let mut out_rgba_buf = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     pipeline.reset_temporal_state();
@@ -733,6 +741,11 @@ pub fn export_snapshot_jpeg(
         let mut src_rgba_buf = Vec::new();
         crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
 
+        let stab_out = if needs_crop {
+            (src_w as usize, src_h as usize)
+        } else {
+            (out_w as usize, out_h as usize)
+        };
         let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
         stab.prepare(
             input,
@@ -740,18 +753,39 @@ pub fn export_snapshot_jpeg(
             meta.fps,
             meta.frame_count,
             (src_w as usize, src_h as usize),
-            (out_w as usize, out_h as usize),
+            stab_out,
             &config.gyroflow,
         )?;
 
-        stab.stabilize_rgba16(
-            frame_ts_us,
-            frame_index,
-            &mut src_rgba_buf,
-            (src_w, src_h),
-            &mut out_rgba_buf,
-            (out_w, out_h),
-        )?;
+        if needs_crop {
+            let mut stab_out_buf = vec![0u16; (src_w as usize) * (src_h as usize) * 4];
+            stab.stabilize_rgba16(
+                frame_ts_us,
+                frame_index,
+                &mut src_rgba_buf,
+                (src_w, src_h),
+                &mut stab_out_buf,
+                (src_w, src_h),
+            )?;
+            crop_and_resize_rgba16(
+                &stab_out_buf,
+                src_w,
+                src_h,
+                crop_rect,
+                &mut out_rgba_buf,
+                out_w,
+                out_h,
+            )?;
+        } else {
+            stab.stabilize_rgba16(
+                frame_ts_us,
+                frame_index,
+                &mut src_rgba_buf,
+                (src_w, src_h),
+                &mut out_rgba_buf,
+                (out_w, out_h),
+            )?;
+        }
 
         let mut colour_cfg = config.clone();
         if config.output.side_by_side {
@@ -760,7 +794,24 @@ pub fn export_snapshot_jpeg(
         pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_cfg)?;
 
         if config.output.side_by_side {
-            if src_w == out_w && src_h == out_h {
+            if needs_crop {
+                let mut raw_sbs_buf = Vec::new();
+                crop_and_resize_rgba16(
+                    &src_rgba_buf,
+                    src_w,
+                    src_h,
+                    crop_rect,
+                    &mut raw_sbs_buf,
+                    out_w,
+                    out_h,
+                )?;
+                crate::video::overlay_left_half_rgba16(
+                    &raw_sbs_buf,
+                    &mut out_rgba_buf,
+                    out_w,
+                    out_h,
+                );
+            } else if src_w == out_w && src_h == out_h {
                 crate::video::overlay_left_half_rgba16(
                     &src_rgba_buf,
                     &mut out_rgba_buf,
@@ -795,6 +846,33 @@ pub fn export_snapshot_jpeg(
                 );
             }
         }
+    } else if needs_crop {
+        let mut to_src_rgba = scaling::Context::get(
+            src_fmt,
+            src_w,
+            src_h,
+            ffmpeg_next::format::Pixel::RGBA64LE,
+            src_w,
+            src_h,
+            scaling::Flags::BILINEAR,
+        )?;
+        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+        crate::video::configure_sws_bt709(&mut to_src_rgba, src_full, true);
+        let mut src_rgba_frame =
+            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h);
+        to_src_rgba.run(&decoded, &mut src_rgba_frame)?;
+        let mut src_rgba_buf = Vec::new();
+        crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
+        crop_and_resize_rgba16(
+            &src_rgba_buf,
+            src_w,
+            src_h,
+            crop_rect,
+            &mut out_rgba_buf,
+            out_w,
+            out_h,
+        )?;
+        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
     } else {
         let mut to_out_rgba = scaling::Context::get(
             src_fmt,
@@ -881,6 +959,20 @@ mod tests {
             .render_current_frame(&cfg, &mut pipeline, (320, 240), false)
             .unwrap();
         assert_eq!(frame0_updated.width, 320);
+
+        // Render with 16:9 aspect ratio and zoom/pan crop: preview keeps full uncropped frame
+        // so the GUI can display desaturated surround outside the crop window.
+        cfg.output.aspect_ratio = crate::config::AspectRatio::Ratio16x9;
+        cfg.crop.zoom = 1.5;
+        cfg.crop.pan_y = -0.05;
+        let frame_16x9 = session
+            .render_current_frame(&cfg, &mut pipeline, (320, 240), false)
+            .unwrap();
+        assert_eq!(frame_16x9.width, 320);
+        assert_eq!(frame_16x9.height, 240);
+        assert!(!frame_16x9.crop_rect.is_identity());
+        cfg.output.aspect_ratio = crate::config::AspectRatio::Auto;
+        cfg.crop = crate::config::CropConfig::default();
 
         // Seek to mid-video and render.
         let sought = session.seek_to_secs(2.0).unwrap();

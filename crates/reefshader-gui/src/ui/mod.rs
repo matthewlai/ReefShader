@@ -55,6 +55,10 @@ pub struct ReefShaderApp {
     lens_profile_name: Option<String>,
     processed_tex: Option<TextureHandle>,
     original_tex: Option<TextureHandle>,
+    processed_desat_tex: Option<TextureHandle>,
+    original_desat_tex: Option<TextureHandle>,
+    overlay_tex: Option<TextureHandle>,
+    overlay_norm_rect: Option<egui::Rect>,
     last_process_ms: Option<f64>,
     last_frame_dims: Option<(u32, u32)>,
     last_colour_params: Option<FixedColourNorm>,
@@ -165,6 +169,10 @@ impl ReefShaderApp {
             lens_profile_name: None,
             processed_tex: None,
             original_tex: None,
+            processed_desat_tex: None,
+            original_desat_tex: None,
+            overlay_tex: None,
+            overlay_norm_rect: None,
             last_process_ms: None,
             last_frame_dims: None,
             last_colour_params: None,
@@ -288,14 +296,14 @@ impl ReefShaderApp {
             self.lens_profile_name = frame.lens_profile_name;
         }
 
-        let proc_img = ColorImage::from_rgba_unmultiplied(
-            [frame.width as usize, frame.height as usize],
-            &frame.processed_rgba8,
-        );
-        let orig_img = ColorImage::from_rgba_unmultiplied(
-            [frame.width as usize, frame.height as usize],
-            &frame.original_rgba8,
-        );
+        let dims = [frame.width as usize, frame.height as usize];
+        let proc_desat = desaturate_rgba8(&frame.processed_rgba8);
+        let orig_desat = desaturate_rgba8(&frame.original_rgba8);
+
+        let proc_img = ColorImage::from_rgba_unmultiplied(dims, &frame.processed_rgba8);
+        let orig_img = ColorImage::from_rgba_unmultiplied(dims, &frame.original_rgba8);
+        let proc_desat_img = ColorImage::from_rgba_unmultiplied(dims, &proc_desat);
+        let orig_desat_img = ColorImage::from_rgba_unmultiplied(dims, &orig_desat);
 
         match &mut self.processed_tex {
             Some(tex) => tex.set(proc_img, TextureOptions::LINEAR),
@@ -317,6 +325,58 @@ impl ReefShaderApp {
                 ));
             }
         }
+        match &mut self.processed_desat_tex {
+            Some(tex) => tex.set(proc_desat_img, TextureOptions::LINEAR),
+            None => {
+                self.processed_desat_tex = Some(ctx.load_texture(
+                    "preview_processed_desat",
+                    proc_desat_img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        match &mut self.original_desat_tex {
+            Some(tex) => tex.set(orig_desat_img, TextureOptions::LINEAR),
+            None => {
+                self.original_desat_tex = Some(ctx.load_texture(
+                    "preview_original_desat",
+                    orig_desat_img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        if let Some(ov) = frame.overlay {
+            if ov.width > 0 && ov.height > 0 && ov.frame_w > 0 && ov.frame_h > 0 {
+                let ov_img = ColorImage::from_rgba_unmultiplied(
+                    [ov.width as usize, ov.height as usize],
+                    &ov.rgba8,
+                );
+                match &mut self.overlay_tex {
+                    Some(tex) => tex.set(ov_img, TextureOptions::LINEAR),
+                    None => {
+                        self.overlay_tex = Some(ctx.load_texture(
+                            "preview_dive_overlay",
+                            ov_img,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                let fw = ov.frame_w as f32;
+                let fh = ov.frame_h as f32;
+                self.overlay_norm_rect = Some(egui::Rect::from_min_max(
+                    egui::Pos2::new(ov.x0 as f32 / fw, ov.y0 as f32 / fh),
+                    egui::Pos2::new(
+                        (ov.x0 + ov.width) as f32 / fw,
+                        (ov.y0 + ov.height) as f32 / fh,
+                    ),
+                ));
+            } else {
+                self.overlay_norm_rect = None;
+            }
+        } else {
+            self.overlay_norm_rect = None;
+        }
     }
 
     fn frame_duration(&self) -> Duration {
@@ -336,6 +396,10 @@ impl ReefShaderApp {
             self.lens_profile_name = None;
             self.processed_tex = None;
             self.original_tex = None;
+            self.processed_desat_tex = None;
+            self.original_desat_tex = None;
+            self.overlay_tex = None;
+            self.overlay_norm_rect = None;
             self.last_process_ms = None;
             self.last_frame_dims = None;
             self.last_colour_params = None;
@@ -855,8 +919,17 @@ impl eframe::App for ReefShaderApp {
             fps: b.fps,
         });
 
+        let mut active_crop = self
+            .active_index
+            .and_then(|idx| self.files.get(idx))
+            .map(|f| f.look.crop);
+
         let preview_actions = egui::CentralPanel::default()
             .show(ui, |ui| {
+                let overlay_layer = self
+                    .overlay_tex
+                    .as_ref()
+                    .zip(self.overlay_norm_rect);
                 preview_panel::show_preview_panel(
                     ui,
                     &self.files,
@@ -864,8 +937,13 @@ impl eframe::App for ReefShaderApp {
                     self.metadata.as_ref(),
                     self.processed_tex.as_ref(),
                     self.original_tex.as_ref(),
+                    self.processed_desat_tex.as_ref(),
+                    self.original_desat_tex.as_ref(),
+                    overlay_layer,
                     &mut self.preview_mode,
                     &mut self.split_position,
+                    active_crop.as_mut(),
+                    self.global_export.output.aspect_ratio,
                     peek_original,
                     self.is_playing,
                     self.current_time_secs,
@@ -881,6 +959,14 @@ impl eframe::App for ReefShaderApp {
                 )
             })
             .inner;
+
+        if preview_actions.crop_changed {
+            if let (Some(idx), Some(crop)) = (self.active_index, active_crop) {
+                if let Some(entry) = self.files.get_mut(idx) {
+                    entry.look.crop = crop;
+                }
+            }
+        }
 
         self.viewport_size = preview_actions.viewport_size;
 
@@ -919,7 +1005,9 @@ impl eframe::App for ReefShaderApp {
                     max_preview_size: self.viewport_size,
                 });
             }
-        } else if config_actions.preview_changed {
+        } else if config_actions.preview_changed
+            || (preview_actions.crop_changed && self.global_export.dive_overlay.enabled)
+        {
             self.request_reprocess();
         }
         if config_actions.load_dives && !self.subsurface_syncing && !is_exporting {
@@ -1013,4 +1101,20 @@ impl eframe::App for ReefShaderApp {
 
         self.drive_playback(&ctx);
     }
+}
+
+fn desaturate_rgba8(rgba: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; rgba.len()];
+    for (dst, px) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        // Rec. 709 luma approximation: 0.2126 R + 0.7152 G + 0.0722 B
+        let luma = ((54u32 * u32::from(px[0])
+            + 183u32 * u32::from(px[1])
+            + 19u32 * u32::from(px[2]))
+            >> 8) as u8;
+        dst[0] = luma;
+        dst[1] = luma;
+        dst[2] = luma;
+        dst[3] = px[3];
+    }
+    out
 }

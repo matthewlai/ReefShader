@@ -2,6 +2,7 @@ pub mod ancuti;
 mod ancuti_gpu;
 pub mod colour;
 pub mod config;
+pub mod crop;
 pub mod dehaze;
 mod dehaze_gpu;
 pub mod error;
@@ -54,6 +55,17 @@ pub fn process_video_with_progress(
     );
 
     let (out_w, out_h) = video::compute_output_dimensions(meta.width, meta.height, config)?;
+    let crop_rect = crop::compute_crop_rect(
+        meta.width,
+        meta.height,
+        config.output.aspect_ratio,
+        &config.crop,
+    )?;
+    let stab_out = if crop_rect.is_identity() {
+        (out_w as usize, out_h as usize)
+    } else {
+        (meta.width as usize, meta.height as usize)
+    };
 
     let stabilizer = if config.gyroflow.enabled {
         let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
@@ -63,7 +75,7 @@ pub fn process_video_with_progress(
             meta.fps,
             meta.frame_count,
             (meta.width as usize, meta.height as usize),
-            (out_w as usize, out_h as usize),
+            stab_out,
             &config.gyroflow,
         )?;
         let profile = stab

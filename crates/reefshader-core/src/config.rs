@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct ProcessingConfig {
     pub scaling: ScalingConfig,
     #[serde(default)]
+    pub crop: CropConfig,
+    #[serde(default)]
     pub lut: LutConfig,
     pub gamma: GammaConfig,
     pub colour_norm: ColourNormConfig,
@@ -21,6 +23,7 @@ impl Default for ProcessingConfig {
     fn default() -> Self {
         Self {
             scaling: ScalingConfig::default(),
+            crop: CropConfig::default(),
             lut: LutConfig::default(),
             gamma: GammaConfig::default(),
             colour_norm: ColourNormConfig::default(),
@@ -372,9 +375,107 @@ impl Default for GyroflowConfig {
     }
 }
 
+/// Target export aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AspectRatio {
+    /// Preserve the input video's aspect ratio.
+    #[default]
+    Auto,
+    /// 16:9 widescreen.
+    Ratio16x9,
+    /// 4:3 standard.
+    Ratio4x3,
+}
+
+impl AspectRatio {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Ratio16x9, Self::Ratio4x3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Same as Input)",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+        }
+    }
+
+    pub fn ratio(self) -> Option<f64> {
+        match self {
+            Self::Auto => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "16:9" | "16x9" => Ok(Self::Ratio16x9),
+            "4:3" | "4x3" => Ok(Self::Ratio4x3),
+            other => Err(format!(
+                "Unknown aspect ratio '{other}'. Supported: auto, 16:9, 4:3"
+            )),
+        }
+    }
+}
+
+pub const MAX_CROP_ZOOM: f32 = 8.0;
+
+/// Per-clip crop framing defined by zoom factor and normalized center offset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropConfig {
+    /// Linear zoom factor (`>= 1.0`; `1.0` = largest crop matching the target aspect ratio).
+    pub zoom: f32,
+    /// Horizontal offset of crop center from source center in normalized source coordinates (`[-0.5, 0.5]`).
+    pub pan_x: f32,
+    /// Vertical offset of crop center from source center in normalized source coordinates (`[-0.5, 0.5]`).
+    pub pan_y: f32,
+}
+
+impl Default for CropConfig {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+impl CropConfig {
+    pub fn is_default(self) -> bool {
+        (self.zoom - 1.0).abs() < 1e-4
+            && self.pan_x.abs() < 1e-4
+            && self.pan_y.abs() < 1e-4
+    }
+
+    pub fn validate(self) -> crate::error::Result<()> {
+        if !self.zoom.is_finite() || self.zoom < 1.0 || self.zoom > MAX_CROP_ZOOM {
+            return Err(crate::error::ReefShaderError::Message(format!(
+                "crop.zoom must be finite and in [1.0, {MAX_CROP_ZOOM}], got {}",
+                self.zoom
+            )));
+        }
+        if !self.pan_x.is_finite() || !(-0.5..=0.5).contains(&self.pan_x) {
+            return Err(crate::error::ReefShaderError::Message(format!(
+                "crop.pan_x must be finite and in [-0.5, 0.5], got {}",
+                self.pan_x
+            )));
+        }
+        if !self.pan_y.is_finite() || !(-0.5..=0.5).contains(&self.pan_y) {
+            return Err(crate::error::ReefShaderError::Message(format!(
+                "crop.pan_y must be finite and in [-0.5, 0.5], got {}",
+                self.pan_y
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputConfig {
     pub side_by_side: bool,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

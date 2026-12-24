@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use reefshader_core::config::{
-    ColourNormConfig, DiveOverlayConfig, EncodeConfig, GammaConfig, GyroflowConfig, LutConfig,
-    OutputConfig, ProcessingConfig, ScalingConfig,
+    ColourNormConfig, CropConfig, DiveOverlayConfig, EncodeConfig, GammaConfig, GyroflowConfig,
+    LutConfig, OutputConfig, ProcessingConfig, ScalingConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,8 @@ pub enum FileStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipLook {
     #[serde(default)]
+    pub crop: CropConfig,
+    #[serde(default)]
     pub lut: LutConfig,
     pub colour_norm: ColourNormConfig,
     pub gamma: GammaConfig,
@@ -52,6 +54,7 @@ pub struct ClipLook {
 impl Default for ClipLook {
     fn default() -> Self {
         Self {
+            crop: CropConfig::default(),
             lut: LutConfig::default(),
             colour_norm: ColourNormConfig::default(),
             gamma: GammaConfig::default(),
@@ -91,6 +94,7 @@ impl Default for GlobalExportConfig {
 pub fn build_processing_config(look: &ClipLook, global: &GlobalExportConfig) -> ProcessingConfig {
     ProcessingConfig {
         scaling: global.scaling.clone(),
+        crop: look.crop,
         lut: look.lut.clone(),
         gamma: look.gamma.clone(),
         colour_norm: look.colour_norm.clone(),

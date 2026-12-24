@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use reefshader_core::config::{
-    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, BuiltinLut, ColourNormMethod, ColourProfile,
-    DetectedColourProfile, FixedColourNorm, OverlayFontWeight,
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, AspectRatio, BuiltinLut, ColourNormMethod,
+    ColourProfile, DetectedColourProfile, FixedColourNorm, OverlayFontWeight,
 };
 use reefshader_core::video::EncoderInfo;
 
@@ -761,8 +761,39 @@ pub fn show_config_panel(
                 });
                 ui.separator();
 
-                // 4. Resolution Scaling
+                // 4. Aspect Ratio & Resolution Scaling
                 section_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Aspect Ratio").strong());
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let prev_ar = global_export.output.aspect_ratio;
+                                egui::ComboBox::from_id_salt("export_aspect_ratio_combo")
+                                    .selected_text(global_export.output.aspect_ratio.label())
+                                    .width(155.0)
+                                    .show_ui(ui, |ui| {
+                                        for &ar in AspectRatio::ALL {
+                                            ui.selectable_value(
+                                                &mut global_export.output.aspect_ratio,
+                                                ar,
+                                                ar.label(),
+                                            );
+                                        }
+                                    });
+                                if global_export.output.aspect_ratio != prev_ar {
+                                    preview_changed = true;
+                                }
+                            },
+                        );
+                    });
+                    ui.label(
+                        RichText::new("Scroll or pinch in the preview to zoom; drag to pan crop.")
+                            .small()
+                            .weak(),
+                    );
+
+                    ui.add_space(6.0);
                     let prev_enabled = global_export.scaling.enabled;
                     ui.checkbox(
                         &mut global_export.scaling.enabled,
@@ -842,9 +873,11 @@ pub fn show_config_panel(
                             });
                         }
                         ui.label(
-                            RichText::new("Height is computed automatically to preserve aspect ratio.")
-                                .small()
-                                .weak(),
+                            RichText::new(
+                                "Height is computed automatically from the target aspect ratio.",
+                            )
+                            .small()
+                            .weak(),
                         );
                     });
                 });

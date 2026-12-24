@@ -347,6 +347,9 @@ pub fn compute_output_dimensions(
             "Invalid source video dimensions: {src_w}x{src_h}"
         )));
     }
+    let src_aspect = f64::from(src_w) / f64::from(src_h);
+    let target_aspect = config.output.aspect_ratio.ratio().unwrap_or(src_aspect);
+
     let (w, h) = if config.scaling.enabled {
         let target_w = config.scaling.width.ok_or_else(|| {
             ReefShaderError::Message(
@@ -358,16 +361,33 @@ pub fn compute_output_dimensions(
                 "Scaling target width must be greater than 0".to_string(),
             ));
         }
-        let ratio = f64::from(target_w) / f64::from(src_w);
-        let target_h = (f64::from(src_h) * ratio).round() as u32;
+        let target_h = (f64::from(target_w) / target_aspect).round() as u32;
         if target_h == 0 {
             return Err(ReefShaderError::Message(format!(
                 "Computed output height is 0 for source {src_w}x{src_h} scaled to width {target_w}"
             )));
         }
         (target_w, target_h)
-    } else {
+    } else if config.output.aspect_ratio.ratio().is_none() {
         (src_w, src_h)
+    } else if src_aspect >= target_aspect {
+        let target_w = (f64::from(src_h) * target_aspect).round() as u32;
+        if target_w == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Computed output width is 0 for source {src_w}x{src_h} with aspect ratio {}",
+                config.output.aspect_ratio.label()
+            )));
+        }
+        (target_w, src_h)
+    } else {
+        let target_h = (f64::from(src_w) / target_aspect).round() as u32;
+        if target_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Computed output height is 0 for source {src_w}x{src_h} with aspect ratio {}",
+                config.output.aspect_ratio.label()
+            )));
+        }
+        (src_w, target_h)
     };
     // YUV420P requires even dimensions.
     let even_w = (w + 1) & !1;
@@ -804,7 +824,10 @@ pub fn transcode_video_with_progress(
         (*ptr).color_primaries = ffmpeg_next::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
         (*ptr).color_trc = ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
     }
+    config.crop.validate()?;
+
     let mut src_rgba_buf: Vec<u16> = Vec::new();
+    let mut stab_out_buf: Vec<u16> = Vec::new();
     let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     let mut raw_sbs_buf: Vec<u16> = Vec::new();
 
@@ -868,6 +891,14 @@ pub fn transcode_video_with_progress(
                 ))
             })?;
 
+            let crop_rect = crate::crop::compute_crop_rect(
+                src_w,
+                src_h,
+                config.output.aspect_ratio,
+                &config.crop,
+            )?;
+            let needs_crop = !crop_rect.is_identity();
+
             if let Some(stab) = stabilizer {
                 if to_rgba_src != Some((src_fmt, src_w, src_h)) {
                     let mut scaler = scaling::Context::get(
@@ -903,19 +934,51 @@ pub fn transcode_video_with_progress(
                 }
                 let frame_ts_us = us - base;
 
-                stab.stabilize_rgba16(
-                    frame_ts_us,
-                    frames_processed,
-                    &mut src_rgba_buf,
-                    (src_w, src_h),
-                    &mut out_rgba_buf,
-                    (out_w, out_h),
-                )?;
+                if needs_crop {
+                    stab_out_buf.resize((src_w as usize) * (src_h as usize) * 4, 0);
+                    stab.stabilize_rgba16(
+                        frame_ts_us,
+                        frames_processed,
+                        &mut src_rgba_buf,
+                        (src_w, src_h),
+                        &mut stab_out_buf,
+                        (src_w, src_h),
+                    )?;
+                    crate::crop::crop_and_resize_rgba16(
+                        &stab_out_buf,
+                        src_w,
+                        src_h,
+                        crop_rect,
+                        &mut out_rgba_buf,
+                        out_w,
+                        out_h,
+                    )?;
+                } else {
+                    stab.stabilize_rgba16(
+                        frame_ts_us,
+                        frames_processed,
+                        &mut src_rgba_buf,
+                        (src_w, src_h),
+                        &mut out_rgba_buf,
+                        (out_w, out_h),
+                    )?;
+                }
 
                 pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_config)?;
 
                 if config.output.side_by_side {
-                    if src_w == out_w && src_h == out_h {
+                    if needs_crop {
+                        crate::crop::crop_and_resize_rgba16(
+                            &src_rgba_buf,
+                            src_w,
+                            src_h,
+                            crop_rect,
+                            &mut raw_sbs_buf,
+                            out_w,
+                            out_h,
+                        )?;
+                        overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
+                    } else if src_w == out_w && src_h == out_h {
                         overlay_left_half_rgba16(&src_rgba_buf, &mut out_rgba_buf, out_w, out_h);
                     } else {
                         if raw_sbs_src != Some((src_fmt, src_w, src_h)) {
@@ -938,6 +1001,41 @@ pub fn transcode_video_with_progress(
                         overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
                     }
                 }
+            } else if needs_crop {
+                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
+                    let mut scaler = scaling::Context::get(
+                        src_fmt,
+                        src_w,
+                        src_h,
+                        ffmpeg_next::format::Pixel::RGBA64LE,
+                        src_w,
+                        src_h,
+                        scaling::Flags::BILINEAR,
+                    )?;
+                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+                    configure_sws_bt709(&mut scaler, src_full, true);
+                    to_rgba_scaler = Some(scaler);
+                    src_rgba_frame =
+                        Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
+                    to_rgba_src = Some((src_fmt, src_w, src_h));
+                }
+
+                let src_frame = src_rgba_frame.as_mut().unwrap();
+                to_rgba_scaler
+                    .as_mut()
+                    .unwrap()
+                    .run(&decoded, src_frame)?;
+                copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+                crate::crop::crop_and_resize_rgba16(
+                    &src_rgba_buf,
+                    src_w,
+                    src_h,
+                    crop_rect,
+                    &mut out_rgba_buf,
+                    out_w,
+                    out_h,
+                )?;
+                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
             } else {
                 if to_rgba_src != Some((src_fmt, src_w, src_h)) {
                     let mut scaler = scaling::Context::get(
@@ -1237,6 +1335,59 @@ mod tests {
         zero_width.scaling.enabled = true;
         zero_width.scaling.width = Some(0);
         assert!(compute_output_dimensions(640, 480, &zero_width).is_err());
+    }
+
+    #[test]
+    fn compute_output_dimensions_respects_aspect_ratio_and_scaling() {
+        use crate::config::AspectRatio;
+        use crate::video::compute_output_dimensions;
+
+        let mut cfg = ProcessingConfig::default();
+        assert_eq!(compute_output_dimensions(3840, 2880, &cfg).unwrap(), (3840, 2880));
+
+        cfg.output.aspect_ratio = AspectRatio::Ratio16x9;
+        assert_eq!(compute_output_dimensions(3840, 2880, &cfg).unwrap(), (3840, 2160));
+        assert_eq!(compute_output_dimensions(640, 480, &cfg).unwrap(), (640, 360));
+
+        cfg.output.aspect_ratio = AspectRatio::Ratio4x3;
+        assert_eq!(compute_output_dimensions(3840, 2160, &cfg).unwrap(), (2880, 2160));
+        assert_eq!(compute_output_dimensions(1920, 1080, &cfg).unwrap(), (1440, 1080));
+
+        cfg.scaling.enabled = true;
+        cfg.scaling.width = Some(1920);
+        cfg.output.aspect_ratio = AspectRatio::Ratio16x9;
+        assert_eq!(compute_output_dimensions(3840, 2880, &cfg).unwrap(), (1920, 1080));
+        cfg.output.aspect_ratio = AspectRatio::Ratio4x3;
+        assert_eq!(compute_output_dimensions(3840, 2160, &cfg).unwrap(), (1920, 1440));
+    }
+
+    #[test]
+    fn transcode_with_aspect_ratio_and_crop_outputs_target_dimensions() {
+        use crate::config::AspectRatio;
+
+        init_ffmpeg().unwrap();
+        let input = test_file("wobbegong.mp4");
+        let output = std::env::temp_dir().join("reefshader_test_wobbegong_16x9_crop.mp4");
+        let _ = std::fs::remove_file(&output);
+
+        let mut cfg = ProcessingConfig::default();
+        cfg.force_cpu = true;
+        cfg.gyroflow.enabled = false;
+        cfg.output.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.crop.zoom = 1.5;
+        cfg.crop.pan_x = 0.05;
+        cfg.crop.pan_y = -0.05;
+        cfg.encode.codec = Some("libx264".to_string());
+
+        let summary = process_video(&input, &output, &cfg).unwrap();
+        assert_eq!(summary.width, 640);
+        assert_eq!(summary.height, 360);
+
+        let out_meta = probe_video(&output).unwrap();
+        assert_eq!(out_meta.width, 640);
+        assert_eq!(out_meta.height, 360);
+
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

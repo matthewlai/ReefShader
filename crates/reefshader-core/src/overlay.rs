@@ -629,7 +629,8 @@ impl DiveOverlayRenderer {
             }
         };
 
-        let mean_luma = region_mean_luminance_rgba16(rgba16, frame_w, frame_h, x0, y0, width, height);
+        let mean_luma =
+            region_mean_luminance_rgba16(rgba16, frame_w, frame_h, x0, y0, width, height);
         let theme = select_theme_with_hysteresis(self.active_theme, mean_luma);
         self.active_theme = Some(theme);
 
@@ -666,6 +667,111 @@ impl DiveOverlayRenderer {
         );
         Ok(())
     }
+
+    /// Renders the telemetry overlay at target output dimensions `(out_w, out_h)` as a standalone
+    /// straight-alpha `RGBA8` layer, sampling background luminance from the corresponding cropped
+    /// region of the uncropped `RGBA16` preview buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_for_crop(
+        &mut self,
+        rgba16: &[u16],
+        buf_w: u32,
+        buf_h: u32,
+        crop_rect: crate::crop::CropRect,
+        out_w: u32,
+        out_h: u32,
+        frame_time_secs: f64,
+    ) -> Result<Option<RenderedOverlay>> {
+        let lines = self.format_lines_at(frame_time_secs)?;
+        if lines.is_empty() || out_w == 0 || out_h == 0 {
+            return Ok(None);
+        }
+
+        let (x0, y0, width, height) = match &self.cached_bitmap {
+            Some(c) if c.frame_w == out_w && c.frame_h == out_h && c.lines == lines => {
+                (c.x0, c.y0, c.width, c.height)
+            }
+            _ => {
+                let initial_theme = self.active_theme.unwrap_or(OverlayTheme::LightOnDark);
+                let bmp = rasterize_overlay(
+                    &lines,
+                    out_w,
+                    out_h,
+                    self.font_scale,
+                    &self.loaded_font,
+                    initial_theme,
+                )?;
+                let rect = (bmp.x0, bmp.y0, bmp.width, bmp.height);
+                self.cached_bitmap = Some(bmp);
+                rect
+            }
+        };
+
+        // Map the overlay's bounding box in output coordinates back into the uncropped preview buffer
+        // to sample the actual background luminance behind the text.
+        let nx0 = crop_rect.x0 + (f64::from(x0) / f64::from(out_w)) * crop_rect.width;
+        let ny0 = crop_rect.y0 + (f64::from(y0) / f64::from(out_h)) * crop_rect.height;
+        let nw = (f64::from(width) / f64::from(out_w)) * crop_rect.width;
+        let nh = (f64::from(height) / f64::from(out_h)) * crop_rect.height;
+
+        let sample_x = (nx0 * f64::from(buf_w)).round().clamp(0.0, f64::from(buf_w)) as u32;
+        let sample_y = (ny0 * f64::from(buf_h)).round().clamp(0.0, f64::from(buf_h)) as u32;
+        let sample_w = ((nw * f64::from(buf_w)).round() as u32)
+            .max(1)
+            .min(buf_w.saturating_sub(sample_x));
+        let sample_h = ((nh * f64::from(buf_h)).round() as u32)
+            .max(1)
+            .min(buf_h.saturating_sub(sample_y));
+
+        let mean_luma = region_mean_luminance_rgba16(
+            rgba16, buf_w, buf_h, sample_x, sample_y, sample_w, sample_h,
+        );
+        let theme = select_theme_with_hysteresis(self.active_theme, mean_luma);
+        self.active_theme = Some(theme);
+
+        let needs_reraster = match &self.cached_bitmap {
+            Some(c) => {
+                c.frame_w != out_w
+                    || c.frame_h != out_h
+                    || c.lines != lines
+                    || c.theme != theme
+            }
+            None => true,
+        };
+        if needs_reraster {
+            self.cached_bitmap = Some(rasterize_overlay(
+                &lines,
+                out_w,
+                out_h,
+                self.font_scale,
+                &self.loaded_font,
+                theme,
+            )?);
+        }
+
+        let bmp = self.cached_bitmap.as_ref().unwrap();
+        Ok(Some(RenderedOverlay {
+            frame_w: out_w,
+            frame_h: out_h,
+            x0: bmp.x0,
+            y0: bmp.y0,
+            width: bmp.width,
+            height: bmp.height,
+            rgba8: bmp.rgba8.clone(),
+        }))
+    }
+}
+
+/// Rasterized RGBA8 telemetry overlay positioned within a target frame of `(frame_w, frame_h)`.
+#[derive(Debug, Clone)]
+pub struct RenderedOverlay {
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub x0: u32,
+    pub y0: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
 }
 
 /// Compute average Rec. 709 relative luminance in `[0.0, 1.0]` over a sub-rectangle of an RGBA16 frame.

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use reefshader_core::config::{
-    ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, DEFAULT_DIVE_OVERLAY_FORMAT,
-    OverlayFontWeight, ProcessingConfig,
+    AspectRatio, ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT,
+    DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight, ProcessingConfig,
 };
 use reefshader_core::overlay::parse_tz_offset_mins;
 
@@ -23,9 +23,25 @@ struct Cli {
     #[arg(short, long)]
     output: PathBuf,
 
-    /// Optional output width (preserves aspect ratio; omitted keeps source resolution)
+    /// Optional output width (preserves target aspect ratio; omitted keeps source resolution)
     #[arg(long)]
     width: Option<u32>,
+
+    /// Output aspect ratio: auto (same as input), 16:9, or 4:3
+    #[arg(long, default_value = "auto")]
+    aspect_ratio: String,
+
+    /// Crop zoom factor (>= 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    crop_zoom: f32,
+
+    /// Horizontal crop pan offset in [-0.5, 0.5]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    crop_pan_x: f32,
+
+    /// Vertical crop pan offset in [-0.5, 0.5]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    crop_pan_y: f32,
 
     /// Input colour profile: auto, rec709, dji-dlog-m, or custom (with --lut)
     #[arg(long, default_value = "auto")]
@@ -176,6 +192,12 @@ fn main() -> Result<()> {
         config.scaling.enabled = true;
         config.scaling.width = Some(width);
     }
+    config.output.aspect_ratio =
+        AspectRatio::parse(&cli.aspect_ratio).map_err(|e| anyhow::anyhow!(e))?;
+    config.crop.zoom = cli.crop_zoom;
+    config.crop.pan_x = cli.crop_pan_x;
+    config.crop.pan_y = cli.crop_pan_y;
+    config.crop.validate()?;
     if let Some(lut_path) = cli.lut {
         config.lut.profile = ColourProfile::Custom;
         config.lut.custom_path = Some(lut_path);
