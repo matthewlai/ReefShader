@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use reefshader_core::config::{
-    AspectRatio, ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, InputColourConfig,
-    DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight, ProcessingConfig,
+    AspectRatio, ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT,
+    DEFAULT_DIVE_OVERLAY_FORMAT, InputColourConfig, OutputBitDepth, OverlayFontWeight,
+    ProcessingConfig, RateControlMode, is_h264_encoder,
 };
 use reefshader_core::overlay::parse_tz_offset_mins;
 
@@ -135,9 +136,21 @@ struct Cli {
     #[arg(long)]
     codec: Option<String>,
 
-    /// Target output bitrate in Mbps
+    /// Output bit depth: 8 or 10
+    #[arg(long, default_value = "8")]
+    bit_depth: String,
+
+    /// Rate control mode: bitrate or quality (automatically set to quality if --quality is given)
+    #[arg(long)]
+    rate_control: Option<String>,
+
+    /// Target output bitrate in Mbps (used with bitrate rate control)
     #[arg(long, default_value_t = 20)]
     bitrate: u32,
+
+    /// Constant/iso-quality value using the selected encoder's scale (e.g. VideoToolbox 1-100 higher=better, CRF/CQ/QP/ICQ 0-51 lower=better)
+    #[arg(long)]
+    quality: Option<u32>,
 
     /// Force CPU colour processing instead of wgpu GPU compute
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
@@ -230,7 +243,26 @@ fn main() -> Result<()> {
     config.gyroflow.lens_profile = cli.lens_profile;
     config.output.side_by_side = cli.side_by_side;
     config.encode.codec = cli.codec;
+    config.encode.bit_depth =
+        OutputBitDepth::parse(&cli.bit_depth).map_err(anyhow::Error::msg)?;
+    if config.encode.bit_depth == OutputBitDepth::Bit10
+        && config
+            .encode
+            .codec
+            .as_deref()
+            .is_some_and(is_h264_encoder)
+    {
+        eprintln!(
+            "Warning: 10-bit H.264 is not well supported by most players or hardware encoders; consider HEVC for 10-bit."
+        );
+    }
     config.encode.bitrate_mbps = cli.bitrate;
+    config.encode.quality = cli.quality;
+    config.encode.rate_control = match cli.rate_control {
+        Some(ref s) => RateControlMode::parse(s).map_err(anyhow::Error::msg)?,
+        None if cli.quality.is_some() => RateControlMode::Quality,
+        None => RateControlMode::Bitrate,
+    };
     config.force_cpu = cli.cpu;
 
     if let Some(dive_log_dir) = cli.dive_log {

@@ -485,9 +485,242 @@ pub(crate) fn rgba16_to_yuv420p_frame(src: &[u16], w: u32, h: u32, dst: &mut fra
     });
 }
 
+/// Dispatches `RGBA16` -> limited-range BT.709 YUV conversion into `dst` based on `dst.format()`
+/// (`YUV420P`, `P010LE`, or `YUV420P10LE`).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn rgba16_to_yuv_frame(src: &[u16], w: u32, h: u32, dst: &mut frame::Video) {
+    match dst.format() {
+        Pixel::YUV420P => rgba16_to_yuv420p_frame(src, w, h, dst),
+        Pixel::P010LE => rgba16_to_p010le_frame(src, w, h, dst),
+        Pixel::YUV420P10LE => rgba16_to_yuv420p10le_frame(src, w, h, dst),
+        other => panic!("Unsupported encoder output pixel format: {other:?}"),
+    }
+}
+
+/// Converts tightly-packed full-range BT.709 `RGBA16` (`src`, `w * h * 4` `u16`s) directly into
+/// an FFmpeg `P010LE` limited-range (MPEG) BT.709 10-bit frame (values in upper 10 bits of `u16`).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn rgba16_to_p010le_frame(src: &[u16], w: u32, h: u32, dst: &mut frame::Video) {
+    let w = w as usize;
+    let h = h as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let y_stride = dst.stride(0);
+    let uv_stride = dst.stride(1);
+
+    let y_addr = dst.data_mut(0).as_mut_ptr() as usize;
+    let uv_addr = dst.data_mut(1).as_mut_ptr() as usize;
+
+    let y_scale = 876.0f32 / 65535.0;
+    let uv_scale = 896.0f32 / (4.0 * 65535.0);
+
+    let ur = -0.1145721f32;
+    let ug = -0.3854279f32;
+    let ub = 0.5f32;
+    let vr = 0.5f32;
+    let vg = -0.4541529f32;
+    let vb = -0.0458471f32;
+
+    (0..ch).into_par_iter().for_each(|by| {
+        let row0 = &src[(by * 2) * w * 4..(by * 2 + 1) * w * 4];
+        let row1 = &src[(by * 2 + 1) * w * 4..(by * 2 + 2) * w * 4];
+
+        let (y_row0, y_row1, uv_row) = unsafe {
+            (
+                std::slice::from_raw_parts_mut((y_addr as *mut u8).add((by * 2) * y_stride), w * 2),
+                std::slice::from_raw_parts_mut(
+                    (y_addr as *mut u8).add((by * 2 + 1) * y_stride),
+                    w * 2,
+                ),
+                std::slice::from_raw_parts_mut((uv_addr as *mut u8).add(by * uv_stride), cw * 4),
+            )
+        };
+
+        for bx in 0..cw {
+            let x0 = bx * 2;
+            let x1 = x0 + 1;
+            let o0 = x0 * 4;
+            let o1 = x1 * 4;
+
+            let r00 = row0[o0] as f32;
+            let g00 = row0[o0 + 1] as f32;
+            let b00 = row0[o0 + 2] as f32;
+
+            let r01 = row0[o1] as f32;
+            let g01 = row0[o1 + 1] as f32;
+            let b01 = row0[o1 + 2] as f32;
+
+            let r10 = row1[o0] as f32;
+            let g10 = row1[o0 + 1] as f32;
+            let b10 = row1[o0 + 2] as f32;
+
+            let r11 = row1[o1] as f32;
+            let g11 = row1[o1 + 1] as f32;
+            let b11 = row1[o1 + 2] as f32;
+
+            let y00 = ((64.5 + y_scale * (BT709_KR * r00 + BT709_KG * g00 + BT709_KB * b00))
+                .clamp(64.0, 940.0) as u16)
+                << 6;
+            let y01 = ((64.5 + y_scale * (BT709_KR * r01 + BT709_KG * g01 + BT709_KB * b01))
+                .clamp(64.0, 940.0) as u16)
+                << 6;
+            let y10 = ((64.5 + y_scale * (BT709_KR * r10 + BT709_KG * g10 + BT709_KB * b10))
+                .clamp(64.0, 940.0) as u16)
+                << 6;
+            let y11 = ((64.5 + y_scale * (BT709_KR * r11 + BT709_KG * g11 + BT709_KB * b11))
+                .clamp(64.0, 940.0) as u16)
+                << 6;
+
+            y_row0[x0 * 2..x0 * 2 + 2].copy_from_slice(&y00.to_le_bytes());
+            y_row0[x1 * 2..x1 * 2 + 2].copy_from_slice(&y01.to_le_bytes());
+            y_row1[x0 * 2..x0 * 2 + 2].copy_from_slice(&y10.to_le_bytes());
+            y_row1[x1 * 2..x1 * 2 + 2].copy_from_slice(&y11.to_le_bytes());
+
+            let r_sum = r00 + r01 + r10 + r11;
+            let g_sum = g00 + g01 + g10 + g11;
+            let b_sum = b00 + b01 + b10 + b11;
+
+            let u = ((512.5 + uv_scale * (ur * r_sum + ug * g_sum + ub * b_sum))
+                .clamp(64.0, 960.0) as u16)
+                << 6;
+            let v = ((512.5 + uv_scale * (vr * r_sum + vg * g_sum + vb * b_sum))
+                .clamp(64.0, 960.0) as u16)
+                << 6;
+
+            uv_row[bx * 4..bx * 4 + 2].copy_from_slice(&u.to_le_bytes());
+            uv_row[bx * 4 + 2..bx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    });
+}
+
+/// Converts tightly-packed full-range BT.709 `RGBA16` (`src`, `w * h * 4` `u16`s) directly into
+/// an FFmpeg `YUV420P10LE` limited-range (MPEG) BT.709 10-bit frame (values in lower 10 bits of `u16`).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn rgba16_to_yuv420p10le_frame(src: &[u16], w: u32, h: u32, dst: &mut frame::Video) {
+    let w = w as usize;
+    let h = h as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let y_stride = dst.stride(0);
+    let u_stride = dst.stride(1);
+    let v_stride = dst.stride(2);
+
+    let y_addr = dst.data_mut(0).as_mut_ptr() as usize;
+    let u_addr = dst.data_mut(1).as_mut_ptr() as usize;
+    let v_addr = dst.data_mut(2).as_mut_ptr() as usize;
+
+    let y_scale = 876.0f32 / 65535.0;
+    let uv_scale = 896.0f32 / (4.0 * 65535.0);
+
+    let ur = -0.1145721f32;
+    let ug = -0.3854279f32;
+    let ub = 0.5f32;
+    let vr = 0.5f32;
+    let vg = -0.4541529f32;
+    let vb = -0.0458471f32;
+
+    (0..ch).into_par_iter().for_each(|by| {
+        let row0 = &src[(by * 2) * w * 4..(by * 2 + 1) * w * 4];
+        let row1 = &src[(by * 2 + 1) * w * 4..(by * 2 + 2) * w * 4];
+
+        let (y_row0, y_row1, u_row, v_row) = unsafe {
+            (
+                std::slice::from_raw_parts_mut((y_addr as *mut u8).add((by * 2) * y_stride), w * 2),
+                std::slice::from_raw_parts_mut(
+                    (y_addr as *mut u8).add((by * 2 + 1) * y_stride),
+                    w * 2,
+                ),
+                std::slice::from_raw_parts_mut((u_addr as *mut u8).add(by * u_stride), cw * 2),
+                std::slice::from_raw_parts_mut((v_addr as *mut u8).add(by * v_stride), cw * 2),
+            )
+        };
+
+        for bx in 0..cw {
+            let x0 = bx * 2;
+            let x1 = x0 + 1;
+            let o0 = x0 * 4;
+            let o1 = x1 * 4;
+
+            let r00 = row0[o0] as f32;
+            let g00 = row0[o0 + 1] as f32;
+            let b00 = row0[o0 + 2] as f32;
+
+            let r01 = row0[o1] as f32;
+            let g01 = row0[o1 + 1] as f32;
+            let b01 = row0[o1 + 2] as f32;
+
+            let r10 = row1[o0] as f32;
+            let g10 = row1[o0 + 1] as f32;
+            let b10 = row1[o0 + 2] as f32;
+
+            let r11 = row1[o1] as f32;
+            let g11 = row1[o1 + 1] as f32;
+            let b11 = row1[o1 + 2] as f32;
+
+            let y00 = (64.5 + y_scale * (BT709_KR * r00 + BT709_KG * g00 + BT709_KB * b00))
+                .clamp(64.0, 940.0) as u16;
+            let y01 = (64.5 + y_scale * (BT709_KR * r01 + BT709_KG * g01 + BT709_KB * b01))
+                .clamp(64.0, 940.0) as u16;
+            let y10 = (64.5 + y_scale * (BT709_KR * r10 + BT709_KG * g10 + BT709_KB * b10))
+                .clamp(64.0, 940.0) as u16;
+            let y11 = (64.5 + y_scale * (BT709_KR * r11 + BT709_KG * g11 + BT709_KB * b11))
+                .clamp(64.0, 940.0) as u16;
+
+            y_row0[x0 * 2..x0 * 2 + 2].copy_from_slice(&y00.to_le_bytes());
+            y_row0[x1 * 2..x1 * 2 + 2].copy_from_slice(&y01.to_le_bytes());
+            y_row1[x0 * 2..x0 * 2 + 2].copy_from_slice(&y10.to_le_bytes());
+            y_row1[x1 * 2..x1 * 2 + 2].copy_from_slice(&y11.to_le_bytes());
+
+            let r_sum = r00 + r01 + r10 + r11;
+            let g_sum = g00 + g01 + g10 + g11;
+            let b_sum = b00 + b01 + b10 + b11;
+
+            let u = (512.5 + uv_scale * (ur * r_sum + ug * g_sum + ub * b_sum))
+                .clamp(64.0, 960.0) as u16;
+            let v = (512.5 + uv_scale * (vr * r_sum + vg * g_sum + vb * b_sum))
+                .clamp(64.0, 960.0) as u16;
+
+            u_row[bx * 2..bx * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            v_row[bx * 2..bx * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    });
+}
+
 #[cfg(all(test, feature = "ffmpeg"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bt709_rgba16_10bit_roundtrips_match_solid_colours() {
+        let (w, h) = (16u32, 16u32);
+        let mut src = vec![0u16; (w * h * 4) as usize];
+        let orig = [28000u16, 42000u16, 51000u16, 65535u16];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&orig);
+        }
+
+        for fmt in [Pixel::P010LE, Pixel::YUV420P10LE] {
+            let mut yuv = frame::Video::new(fmt, w, h);
+            yuv.set_color_range(ffmpeg_next::color::Range::MPEG);
+            rgba16_to_yuv_frame(&src, w, h, &mut yuv);
+
+            let mut back = Vec::new();
+            assert!(yuv_frame_to_rgba16(&yuv, &mut back));
+            for px in back.chunks_exact(4) {
+                for c in 0..3 {
+                    assert!(
+                        px[c].abs_diff(orig[c]) < 120,
+                        "{fmt:?} channel {c} roundtrip mismatch: got {}, expected {}",
+                        px[c],
+                        orig[c]
+                    );
+                }
+                assert_eq!(px[3], 65535);
+            }
+        }
+    }
 
     #[test]
     fn bt709_rgba16_yuv420p_roundtrip_matches_solid_colours() {

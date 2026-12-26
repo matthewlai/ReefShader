@@ -484,19 +484,185 @@ pub struct OutputConfig {
     pub aspect_ratio: AspectRatio,
 }
 
+/// Rate control mode for video encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum RateControlMode {
+    /// Target average bitrate in Mbps.
+    #[default]
+    Bitrate,
+    /// Constant/iso-quality mode (encoder-specific scale: CRF, CQ, ICQ, QP, or VideoToolbox q).
+    Quality,
+}
+
+impl RateControlMode {
+    pub const ALL: &'static [Self] = &[Self::Bitrate, Self::Quality];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bitrate => "Bitrate",
+            Self::Quality => "Quality",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bitrate" | "abr" | "cbr" => Ok(Self::Bitrate),
+            "quality" | "crf" | "cq" | "qp" | "icq" | "q" => Ok(Self::Quality),
+            other => Err(format!(
+                "Unknown rate control mode '{other}'. Supported: bitrate, quality"
+            )),
+        }
+    }
+}
+
+/// Quality scale specification for a specific FFmpeg video encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderQualitySpec {
+    /// Short parameter label shown in the UI (e.g. `"Quality"`, `"CRF"`, `"CQ"`, `"ICQ"`, `"QP"`).
+    pub param_label: &'static str,
+    /// Inclusive minimum value for this encoder's quality scale.
+    pub min: u32,
+    /// Inclusive maximum value for this encoder's quality scale.
+    pub max: u32,
+    /// Recommended starting value for underwater video.
+    pub default: u32,
+    /// `true` if higher values mean higher quality (VideoToolbox), `false` if lower means higher quality.
+    pub higher_is_better: bool,
+}
+
+/// Returns the iso-quality parameter specification for a known FFmpeg encoder name.
+pub fn encoder_quality_spec(encoder_name: &str) -> Option<EncoderQualitySpec> {
+    match encoder_name {
+        "hevc_videotoolbox" | "h264_videotoolbox" => Some(EncoderQualitySpec {
+            param_label: "Quality",
+            min: 1,
+            max: 100,
+            default: 65,
+            higher_is_better: true,
+        }),
+        "hevc_nvenc" => Some(EncoderQualitySpec {
+            param_label: "CQ",
+            min: 1,
+            max: 51,
+            default: 24,
+            higher_is_better: false,
+        }),
+        "h264_nvenc" => Some(EncoderQualitySpec {
+            param_label: "CQ",
+            min: 1,
+            max: 51,
+            default: 20,
+            higher_is_better: false,
+        }),
+        "hevc_vaapi" => Some(EncoderQualitySpec {
+            param_label: "QP",
+            min: 1,
+            max: 51,
+            default: 25,
+            higher_is_better: false,
+        }),
+        "h264_vaapi" => Some(EncoderQualitySpec {
+            param_label: "QP",
+            min: 1,
+            max: 51,
+            default: 22,
+            higher_is_better: false,
+        }),
+        "hevc_qsv" => Some(EncoderQualitySpec {
+            param_label: "ICQ",
+            min: 1,
+            max: 51,
+            default: 25,
+            higher_is_better: false,
+        }),
+        "h264_qsv" => Some(EncoderQualitySpec {
+            param_label: "ICQ",
+            min: 1,
+            max: 51,
+            default: 23,
+            higher_is_better: false,
+        }),
+        "libx265" => Some(EncoderQualitySpec {
+            param_label: "CRF",
+            min: 0,
+            max: 51,
+            default: 24,
+            higher_is_better: false,
+        }),
+        "libx264" => Some(EncoderQualitySpec {
+            param_label: "CRF",
+            min: 0,
+            max: 51,
+            default: 20,
+            higher_is_better: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Output bit depth for video encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum OutputBitDepth {
+    /// Standard 8-bit output (`yuv420p`). Broadest playback compatibility.
+    #[default]
+    Bit8,
+    /// 10-bit output (`p010le` for hardware encoders, `yuv420p10le` for software encoders).
+    /// Reduces banding in underwater gradients; best paired with HEVC.
+    Bit10,
+}
+
+impl OutputBitDepth {
+    pub const ALL: &'static [Self] = &[Self::Bit8, Self::Bit10];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8-bit",
+            Self::Bit10 => "10-bit",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "8" | "8bit" | "8-bit" => Ok(Self::Bit8),
+            "10" | "10bit" | "10-bit" => Ok(Self::Bit10),
+            other => Err(format!(
+                "Unknown bit depth '{other}'. Supported: 8, 10"
+            )),
+        }
+    }
+}
+
+/// Returns `true` if `encoder_name` is an H.264 / AVC encoder.
+pub fn is_h264_encoder(encoder_name: &str) -> bool {
+    encoder_name.contains("264")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeConfig {
     /// Optional explicit FFmpeg encoder name (e.g. `hevc_videotoolbox`, `libx265`, `libx264`).
     /// When `None`, ReefShader picks the best available encoder for the platform.
     pub codec: Option<String>,
+    /// Output bit depth (8-bit or 10-bit).
+    #[serde(default)]
+    pub bit_depth: OutputBitDepth,
+    /// Rate control mode: target bitrate (Mbps) or constant/iso-quality.
+    #[serde(default)]
+    pub rate_control: RateControlMode,
     pub bitrate_mbps: u32,
+    /// Encoder-specific quality target used when `rate_control == RateControlMode::Quality`.
+    /// When `None`, the selected encoder's recommended default quality is used.
+    #[serde(default)]
+    pub quality: Option<u32>,
 }
 
 impl Default for EncodeConfig {
     fn default() -> Self {
         Self {
             codec: None,
+            bit_depth: OutputBitDepth::Bit8,
+            rate_control: RateControlMode::Bitrate,
             bitrate_mbps: 20,
+            quality: None,
         }
     }
 }

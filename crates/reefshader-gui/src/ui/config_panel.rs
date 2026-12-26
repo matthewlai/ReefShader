@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use reefshader_core::config::{
     AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, AspectRatio, ColourNormMethod,
-    ColourProfile, FixedColourNorm, InputColourConfig, OverlayFontWeight,
+    ColourProfile, FixedColourNorm, InputColourConfig, OutputBitDepth, OverlayFontWeight,
+    RateControlMode, encoder_quality_spec, is_h264_encoder,
 };
 use reefshader_core::video::EncoderInfo;
 
@@ -1118,6 +1119,13 @@ pub fn show_config_panel(
                             .unwrap_or_else(|| name.to_string()),
                     };
 
+                    let prev_effective_codec = global_export
+                        .encode
+                        .codec
+                        .as_deref()
+                        .or_else(|| available_encoders.first().map(|e| e.name.as_str()))
+                        .map(str::to_string);
+
                     ui.horizontal(|ui| {
                         ui.label("Codec");
                         egui::ComboBox::from_id_salt("encode_codec_combo")
@@ -1138,14 +1146,124 @@ pub fn show_config_panel(
                             });
                     });
 
+                    let effective_codec = global_export
+                        .encode
+                        .codec
+                        .as_deref()
+                        .or_else(|| available_encoders.first().map(|e| e.name.as_str()));
+
+                    if prev_effective_codec.as_deref() != effective_codec {
+                        let prev_spec = prev_effective_codec
+                            .as_deref()
+                            .and_then(encoder_quality_spec);
+                        let new_spec = effective_codec.and_then(encoder_quality_spec);
+                        if prev_spec != new_spec {
+                            global_export.encode.quality = new_spec.map(|s| s.default);
+                        }
+                    }
+
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label("Bitrate (Mbps)");
-                        ui.add(
-                            egui::Slider::new(&mut global_export.encode.bitrate_mbps, 1..=200)
-                                .clamping(egui::SliderClamping::Always),
-                        );
+                        ui.label("Bit Depth");
+                        egui::ComboBox::from_id_salt("encode_bit_depth_combo")
+                            .selected_text(global_export.encode.bit_depth.label())
+                            .show_ui(ui, |ui| {
+                                for &depth in OutputBitDepth::ALL {
+                                    ui.selectable_value(
+                                        &mut global_export.encode.bit_depth,
+                                        depth,
+                                        depth.label(),
+                                    );
+                                }
+                            });
                     });
+
+                    if global_export.encode.bit_depth == OutputBitDepth::Bit10
+                        && effective_codec.is_some_and(is_h264_encoder)
+                    {
+                        ui.label(
+                            RichText::new(
+                                "Warning: 10-bit H.264 is not well supported by most players or hardware encoders. Consider HEVC for 10-bit.",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(235, 165, 65)),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Rate Control");
+                        egui::ComboBox::from_id_salt("encode_rate_control_combo")
+                            .selected_text(global_export.encode.rate_control.label())
+                            .show_ui(ui, |ui| {
+                                for &mode in RateControlMode::ALL {
+                                    ui.selectable_value(
+                                        &mut global_export.encode.rate_control,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(2.0);
+                    match global_export.encode.rate_control {
+                        RateControlMode::Bitrate => {
+                            ui.horizontal(|ui| {
+                                ui.label("Bitrate (Mbps)");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut global_export.encode.bitrate_mbps,
+                                        1..=200,
+                                    )
+                                    .clamping(egui::SliderClamping::Always),
+                                );
+                            });
+                        }
+                        RateControlMode::Quality => {
+                            if let Some(spec) = effective_codec.and_then(encoder_quality_spec) {
+                                let mut q = global_export
+                                    .encode
+                                    .quality
+                                    .unwrap_or(spec.default)
+                                    .clamp(spec.min, spec.max);
+                                if global_export.encode.quality != Some(q) {
+                                    global_export.encode.quality = Some(q);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(spec.param_label);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut q, spec.min..=spec.max)
+                                                .clamping(egui::SliderClamping::Always),
+                                        )
+                                        .changed()
+                                    {
+                                        global_export.encode.quality = Some(q);
+                                    }
+                                });
+                                let dir_hint = if spec.higher_is_better {
+                                    "higher = better"
+                                } else {
+                                    "lower = better"
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Range {}–{} ({}, default {})",
+                                        spec.min, spec.max, dir_hint, spec.default
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("No quality scale defined for selected encoder.")
+                                        .small()
+                                        .color(Color32::from_rgb(230, 140, 80)),
+                                );
+                            }
+                        }
+                    }
 
                     egui::CollapsingHeader::new(RichText::new("Advanced").small())
                         .id_salt("encode_advanced")

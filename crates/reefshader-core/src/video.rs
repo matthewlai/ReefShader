@@ -329,27 +329,28 @@ const ENCODER_CANDIDATES: &[(&str, &str, bool)] = &[
 
 #[cfg(feature = "ffmpeg")]
 fn open_video_encoder(
-    requested: Option<&str>,
+    encode: &crate::config::EncodeConfig,
     width: u32,
     height: u32,
     fps_rational: ffmpeg_next::Rational,
     enc_time_base: ffmpeg_next::Rational,
-    bitrate_mbps: u32,
     global_header: bool,
 ) -> Result<(String, ffmpeg_next::encoder::Video)> {
+    use crate::config::{RateControlMode, encoder_quality_spec};
+
     if width == 0 || height == 0 {
         return Err(ReefShaderError::Message(format!(
             "Invalid encoder dimensions: {width}x{height}"
         )));
     }
-    if bitrate_mbps == 0 {
+    if encode.rate_control == RateControlMode::Bitrate && encode.bitrate_mbps == 0 {
         return Err(ReefShaderError::Message(
             "Target bitrate must be greater than 0 Mbps".to_string(),
         ));
     }
 
-    let candidates: Vec<&str> = if let Some(name) = requested {
-        vec![name]
+    let candidates: Vec<&str> = if let Some(ref name) = encode.codec {
+        vec![name.as_str()]
     } else {
         ENCODER_CANDIDATES.iter().map(|&(name, _, _)| name).collect()
     };
@@ -370,9 +371,24 @@ fn open_video_encoder(
             }
         };
 
+        let pix_fmt = match encode.bit_depth {
+            crate::config::OutputBitDepth::Bit8 => ffmpeg_next::format::Pixel::YUV420P,
+            crate::config::OutputBitDepth::Bit10 => match name {
+                "libx264" | "libx265" => ffmpeg_next::format::Pixel::YUV420P10LE,
+                _ => ffmpeg_next::format::Pixel::P010LE,
+            },
+        };
+        if encode.bit_depth == crate::config::OutputBitDepth::Bit10
+            && crate::config::is_h264_encoder(name)
+        {
+            log::warn!(
+                "10-bit H.264 ({name}) is not well supported by most players or hardware encoders; consider HEVC for 10-bit output"
+            );
+        }
+
         video.set_width(width);
         video.set_height(height);
-        video.set_format(ffmpeg_next::format::Pixel::YUV420P);
+        video.set_format(pix_fmt);
         video.set_colorspace(ffmpeg_next::color::Space::BT709);
         video.set_color_range(ffmpeg_next::color::Range::MPEG);
         unsafe {
@@ -382,17 +398,66 @@ fn open_video_encoder(
         }
         video.set_frame_rate(Some(fps_rational));
         video.set_time_base(enc_time_base);
-        video.set_bit_rate((bitrate_mbps as usize) * 1_000_000);
         if global_header {
             video.set_flags(ffmpeg_next::codec::Flags::GLOBAL_HEADER);
         }
 
         let mut opts = ffmpeg_next::Dictionary::new();
+        if encode.bit_depth == crate::config::OutputBitDepth::Bit10 {
+            if name.contains("hevc") || name == "libx265" {
+                opts.set("profile", "main10");
+            } else if name == "libx264" {
+                opts.set("profile", "high10");
+            }
+        }
         if name == "libx264" || name == "libx265" {
             opts.set("preset", "medium");
         }
         if name == "libx265" {
             opts.set("x265-params", "log-level=error");
+        }
+
+        match encode.rate_control {
+            RateControlMode::Bitrate => {
+                video.set_bit_rate((encode.bitrate_mbps as usize) * 1_000_000);
+            }
+            RateControlMode::Quality => {
+                let Some(spec) = encoder_quality_spec(name) else {
+                    return Err(ReefShaderError::Message(format!(
+                        "Quality-based rate control is not configured for encoder '{name}'"
+                    )));
+                };
+                let q = encode.quality.unwrap_or(spec.default);
+                if q < spec.min || q > spec.max {
+                    return Err(ReefShaderError::Message(format!(
+                        "Quality value {q} is out of range for encoder '{name}' ({}: {}..={})",
+                        spec.param_label, spec.min, spec.max
+                    )));
+                }
+                video.set_bit_rate(0);
+                match name {
+                    // videotoolboxenc.c divides global_quality by 100.0 when AV_CODEC_FLAG_QSCALE is unset.
+                    "hevc_videotoolbox" | "h264_videotoolbox" => unsafe {
+                        (*video.as_mut_ptr()).global_quality = q as i32;
+                    },
+                    // qsvenc.c selects MFX_RATECONTROL_ICQ when global_quality > 0 and QSCALE is unset.
+                    "hevc_qsv" | "h264_qsv" => unsafe {
+                        (*video.as_mut_ptr()).global_quality = q as i32;
+                    },
+                    "hevc_nvenc" | "h264_nvenc" => {
+                        opts.set("rc", "vbr");
+                        opts.set("cq", &q.to_string());
+                    }
+                    "hevc_vaapi" | "h264_vaapi" => {
+                        opts.set("rc_mode", "CQP");
+                        opts.set("qp", &q.to_string());
+                    }
+                    "libx265" | "libx264" => {
+                        opts.set("crf", &q.to_string());
+                    }
+                    _ => unreachable!("encoder_quality_spec returned Some for unknown encoder"),
+                }
+            }
         }
 
         match video.open_with(opts) {
@@ -414,7 +479,14 @@ pub fn available_encoders() -> Vec<EncoderInfo> {
     let tb = ffmpeg_next::Rational(1, 30);
     let mut result = Vec::new();
     for &(name, display_name, hardware) in ENCODER_CANDIDATES {
-        if open_video_encoder(Some(name), 320, 240, fps, tb, 5, false).is_ok() {
+        let probe_cfg = crate::config::EncodeConfig {
+            codec: Some(name.to_string()),
+            bit_depth: crate::config::OutputBitDepth::Bit8,
+            rate_control: crate::config::RateControlMode::Bitrate,
+            bitrate_mbps: 5,
+            quality: None,
+        };
+        if open_video_encoder(&probe_cfg, 320, 240, fps, tb, false).is_ok() {
             result.push(EncoderInfo {
                 name: name.to_string(),
                 display_name: display_name.to_string(),
@@ -605,12 +677,11 @@ pub fn transcode_video_with_progress(
             let in_video_tb = ist.time_base();
 
             let (name, opened_enc) = open_video_encoder(
-                config.encode.codec.as_deref(),
+                &config.encode,
                 out_w,
                 out_h,
                 fps_rational,
                 enc_time_base,
-                config.encode.bitrate_mbps,
                 global_header,
             )?;
 
@@ -687,7 +758,7 @@ pub fn transcode_video_with_progress(
 
     let mut decoded = frame::Video::empty();
     let mut src_rgba_frame: Option<frame::Video> = None;
-    let mut yuv_frame = frame::Video::new(ffmpeg_next::format::Pixel::YUV420P, out_w, out_h);
+    let mut yuv_frame = frame::Video::new(encoder.format(), out_w, out_h);
     yuv_frame.set_color_space(ffmpeg_next::color::Space::BT709);
     yuv_frame.set_color_range(ffmpeg_next::color::Range::MPEG);
     unsafe {
@@ -1008,7 +1079,7 @@ pub fn transcode_video_with_progress(
             }
 
             let t_sws_out = Instant::now();
-            crate::yuv::rgba16_to_yuv420p_frame(&out_rgba_buf, out_w, out_h, &mut yuv_frame);
+            crate::yuv::rgba16_to_yuv_frame(&out_rgba_buf, out_w, out_h, &mut yuv_frame);
             if do_prof {
                 prof_sws_out_ms += t_sws_out.elapsed().as_secs_f64() * 1000.0;
             }
@@ -1363,6 +1434,70 @@ mod tests {
     }
 
     #[test]
+    fn quality_rate_control_validates_range_and_opens_encoders() {
+        use crate::config::{EncodeConfig, OutputBitDepth, RateControlMode};
+
+        init_ffmpeg().unwrap();
+        let fps = ffmpeg_next::Rational(30, 1);
+        let tb = ffmpeg_next::Rational(1, 30);
+
+        // libx264 CRF quality mode should open cleanly.
+        let x264_ok = EncodeConfig {
+            codec: Some("libx264".to_string()),
+            bit_depth: OutputBitDepth::Bit8,
+            rate_control: RateControlMode::Quality,
+            bitrate_mbps: 20,
+            quality: Some(23),
+        };
+        let (name, _enc) = super::open_video_encoder(&x264_ok, 320, 240, fps, tb, false).unwrap();
+        assert_eq!(name, "libx264");
+
+        // Out-of-range CRF must fail early.
+        let x264_bad = EncodeConfig {
+            codec: Some("libx264".to_string()),
+            bit_depth: OutputBitDepth::Bit8,
+            rate_control: RateControlMode::Quality,
+            bitrate_mbps: 20,
+            quality: Some(99),
+        };
+        assert!(super::open_video_encoder(&x264_bad, 320, 240, fps, tb, false).is_err());
+
+        // On macOS, verify VideoToolbox 8-bit and 10-bit quality modes open and reject out-of-range values.
+        if ffmpeg_next::encoder::find_by_name("hevc_videotoolbox").is_some() {
+            let vt_ok = EncodeConfig {
+                codec: Some("hevc_videotoolbox".to_string()),
+                bit_depth: OutputBitDepth::Bit8,
+                rate_control: RateControlMode::Quality,
+                bitrate_mbps: 20,
+                quality: Some(65),
+            };
+            let (name, _enc) = super::open_video_encoder(&vt_ok, 320, 240, fps, tb, false).unwrap();
+            assert_eq!(name, "hevc_videotoolbox");
+
+            let vt_10bit = EncodeConfig {
+                codec: Some("hevc_videotoolbox".to_string()),
+                bit_depth: OutputBitDepth::Bit10,
+                rate_control: RateControlMode::Quality,
+                bitrate_mbps: 20,
+                quality: Some(65),
+            };
+            let (name10, enc10) =
+                super::open_video_encoder(&vt_10bit, 320, 240, fps, tb, false).unwrap();
+            assert_eq!(name10, "hevc_videotoolbox");
+            assert_eq!(enc10.format(), ffmpeg_next::format::Pixel::P010LE);
+
+            let vt_bad = EncodeConfig {
+                codec: Some("hevc_videotoolbox".to_string()),
+                bit_depth: OutputBitDepth::Bit8,
+                rate_control: RateControlMode::Quality,
+                bitrate_mbps: 20,
+                quality: Some(0),
+            };
+            assert!(super::open_video_encoder(&vt_bad, 320, 240, fps, tb, false).is_err());
+        }
+    }
+
+    #[test]
     fn available_encoders_returns_at_least_one() {
         init_ffmpeg().unwrap();
         let encoders = crate::video::available_encoders();
@@ -1545,13 +1680,19 @@ mod tests {
         let mut octx = format::output(path).unwrap();
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
         let enc_tb = fps.invert();
+        let enc_cfg = crate::config::EncodeConfig {
+            codec: Some("libx264".to_string()),
+            bit_depth: crate::config::OutputBitDepth::Bit8,
+            rate_control: crate::config::RateControlMode::Bitrate,
+            bitrate_mbps: 2,
+            quality: None,
+        };
         let (name, mut enc) = super::open_video_encoder(
-            Some("libx264"),
+            &enc_cfg,
             width,
             height,
             fps,
             enc_tb,
-            2,
             global_header,
         )
         .unwrap();
