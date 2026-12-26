@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use reefshader_core::config::{
-    AspectRatio, ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT,
+    AspectRatio, ColourNormMethod, ColourProfile, DEFAULT_DIVE_OVERLAY_FONT, InputColourConfig,
     DEFAULT_DIVE_OVERLAY_FORMAT, OverlayFontWeight, ProcessingConfig,
 };
 use reefshader_core::overlay::parse_tz_offset_mins;
@@ -199,10 +199,10 @@ fn main() -> Result<()> {
     config.crop.pan_y = cli.crop_pan_y;
     config.crop.validate()?;
     if let Some(lut_path) = cli.lut {
-        config.lut.profile = ColourProfile::Custom;
+        config.lut.profile = InputColourConfig::Explicit(ColourProfile::CustomLut);
         config.lut.custom_path = Some(lut_path);
     } else {
-        config.lut.profile = ColourProfile::parse(&cli.colour_profile)
+        config.lut.profile = InputColourConfig::parse(&cli.colour_profile)
             .map_err(|e| anyhow::anyhow!(e))?;
     }
     config.colour_norm.enabled = cli.colour_norm;

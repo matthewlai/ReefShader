@@ -8,7 +8,7 @@ use crate::ancuti_gpu::GpuAncutiEngine;
 use crate::dehaze_gpu::GpuUdcpEngine;
 use crate::config::{
     AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, ColourNormMethod,
-    DetectedColourProfile, FixedColourNorm, LutSource, ProcessingConfig,
+    ColourProfile, FixedColourNorm, LinearMapping, LutSource, ProcessingConfig,
 };
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
@@ -200,7 +200,7 @@ pub struct ColourPipeline {
     backend: PipelineBackend,
     state: ColourState,
     lut_cache: Option<(LutSource, Lut3D)>,
-    detected_colour_profile: Option<DetectedColourProfile>,
+    detected_colour_profile: Option<ColourProfile>,
 }
 
 enum PipelineBackend {
@@ -235,7 +235,7 @@ impl ColourPipeline {
         })
     }
 
-    pub fn set_detected_colour_profile(&mut self, profile: Option<DetectedColourProfile>) {
+    pub fn set_detected_colour_profile(&mut self, profile: Option<ColourProfile>) {
         self.detected_colour_profile = profile;
     }
 
@@ -294,22 +294,24 @@ impl ColourPipeline {
             )));
         }
 
-        let active_lut: Option<(&LutSource, &Lut3D)> =
-            match config.lut.resolve(self.detected_colour_profile) {
-                Ok(Some(source)) => {
-                    let needs_load = self
-                        .lut_cache
-                        .as_ref()
-                        .is_none_or(|(cached_src, _)| cached_src != &source);
-                    if needs_load {
-                        let lut = Lut3D::load_source(&source)?;
-                        self.lut_cache = Some((source, lut));
-                    }
-                    self.lut_cache.as_ref().map(|(s, l)| (s, l))
+        let mapping = config
+            .lut
+            .resolve_mapping(self.detected_colour_profile)
+            .map_err(ReefShaderError::Message)?;
+        let active_lut: Option<(&LutSource, &Lut3D)> = match mapping {
+            LinearMapping::Rec709Linearize => None,
+            LinearMapping::LutThenRec709Linearize(source) => {
+                let needs_load = self
+                    .lut_cache
+                    .as_ref()
+                    .is_none_or(|(cached_src, _)| cached_src != &source);
+                if needs_load {
+                    let lut = Lut3D::load_source(&source)?;
+                    self.lut_cache = Some((source, lut));
                 }
-                Ok(None) => None,
-                Err(msg) => return Err(ReefShaderError::Message(msg)),
-            };
+                self.lut_cache.as_ref().map(|(s, l)| (s, l))
+            }
+        };
 
         if config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti {
             return match &mut self.backend {
@@ -1481,7 +1483,9 @@ LUT_3D_SIZE 2
 
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
-        cfg.lut.profile = crate::config::ColourProfile::Custom;
+        cfg.lut.profile = crate::config::InputColourConfig::Explicit(
+            crate::config::ColourProfile::CustomLut,
+        );
         cfg.lut.custom_path = Some(lut_path.clone());
         cfg.colour_norm.enabled = false;
         cfg.colour_norm.dehaze = 0.0;

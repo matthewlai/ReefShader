@@ -20,6 +20,7 @@ image.workspace = true
 log.workspace = true
 png.workspace = true
 pollster.workspace = true
+prost.workspace = true
 rayon.workspace = true
 reefshader-dive = { path = "../reefshader-dive" }
 serde.workspace = true

@@ -23,7 +23,7 @@ impl Lut3D {
         Self::parse_cube(&text, path)
     }
 
-    pub fn load_builtin(builtin: BuiltinLut) -> Result<Self> {
+    pub(crate) fn load_builtin(builtin: BuiltinLut) -> Result<Self> {
         match builtin {
             BuiltinLut::DjiDLogM => Self::parse_cube(
                 BUNDLED_DJI_DLOGM_CUBE,
@@ -32,7 +32,7 @@ impl Lut3D {
         }
     }
 
-    pub fn load_source(source: &LutSource) -> Result<Self> {
+    pub(crate) fn load_source(source: &LutSource) -> Result<Self> {
         match source {
             LutSource::Builtin(b) => Self::load_builtin(*b),
             LutSource::Custom(path) => Self::load_cube(path),

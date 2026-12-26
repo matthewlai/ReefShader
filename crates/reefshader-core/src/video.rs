@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::colour::{ColourBackend, ColourPipeline};
-use crate::config::{BuiltinLut, DetectedColourProfile, ProcessingConfig};
+use crate::config::{ColourProfile, ProcessingConfig};
 use crate::error::{ReefShaderError, Result};
 use crate::overlay::DiveOverlayRenderer;
 use crate::stabilize::Stabilizer;
@@ -17,7 +17,7 @@ pub struct VideoMetadata {
     pub frame_count: usize,
     pub decoder_name: String,
     pub creation_time: Option<String>,
-    pub detected_colour_profile: DetectedColourProfile,
+    pub detected_colour_profile: ColourProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,31 +67,36 @@ fn stream_frame_rate(
 ) -> Result<ffmpeg_next::Rational> {
     let avg = stream.avg_frame_rate();
     let real = stream.rate();
-    let avg_valid = avg.numerator() > 0 && avg.denominator() > 0;
-    let real_valid = real.numerator() > 0 && real.denominator() > 0;
+    if avg.numerator() <= 0
+        || avg.denominator() <= 0
+        || real.numerator() <= 0
+        || real.denominator() <= 0
+    {
+        return Err(ReefShaderError::Message(format!(
+            "Could not determine valid frame rate for {} (avg {}/{}, r_frame_rate {}/{})",
+            path.display(),
+            avg.numerator(),
+            avg.denominator(),
+            real.numerator(),
+            real.denominator()
+        )));
+    }
 
-    if avg_valid && real_valid {
-        let avg_fps = f64::from(avg.numerator()) / f64::from(avg.denominator());
-        let real_fps = f64::from(real.numerator()) / f64::from(real.denominator());
-        // Prefer the canonical r_frame_rate when it agrees closely with avg_frame_rate
-        // (avoids noisy container ratios like 8875/177 when the nominal rate is 50/1).
-        if real_fps <= 1000.0 && (real_fps - avg_fps).abs() / avg_fps < 0.02 {
-            return Ok(real);
-        }
-        return Ok(avg);
-    }
-    if avg_valid {
-        return Ok(avg);
-    }
-    if real_valid {
+    let avg_fps = f64::from(avg.numerator()) / f64::from(avg.denominator());
+    let real_fps = f64::from(real.numerator()) / f64::from(real.denominator());
+    // Prefer the canonical r_frame_rate when it agrees closely with avg_frame_rate
+    // (avoids noisy container ratios like 8875/177 when the nominal rate is 50/1).
+    if real_fps <= 1000.0 && (real_fps - avg_fps).abs() / avg_fps < 0.02 {
         return Ok(real);
     }
 
     Err(ReefShaderError::Message(format!(
-        "Could not determine valid frame rate for {} (avg {}/{}, r_frame_rate {}/{})",
+        "Variable frame rate (VFR) video is not supported for {} (avg_frame_rate={:.3} fps [{}/{}], r_frame_rate={:.3} fps [{}/{}])",
         path.display(),
+        avg_fps,
         avg.numerator(),
         avg.denominator(),
+        real_fps,
         real.numerator(),
         real.denominator()
     )))
@@ -113,36 +118,11 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     let codec_params = stream.parameters();
     let decoder = ffmpeg_next::codec::context::Context::from_parameters(codec_params)?;
     let video = decoder.decoder().video()?;
-    if video.width() == 0 || video.height() == 0 {
-        return Err(ReefShaderError::Message(format!(
-            "Invalid video dimensions {}x{} in {}",
-            video.width(),
-            video.height(),
-            path.display()
-        )));
-    }
 
     let raw_duration = ictx.duration();
-    if raw_duration <= 0 {
-        return Err(ReefShaderError::Message(format!(
-            "Could not determine valid duration for {}",
-            path.display()
-        )));
-    }
     let duration_secs = raw_duration as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE);
 
-    let frame_count = if stream.frames() > 0 {
-        stream.frames() as usize
-    } else {
-        let estimated = (duration_secs * fps).round() as usize;
-        if estimated == 0 {
-            return Err(ReefShaderError::Message(format!(
-                "Could not determine valid frame count for {}",
-                path.display()
-            )));
-        }
-        estimated
-    };
+    let frame_count = stream.frames() as usize;
 
     let decoder_name = video
         .codec()
@@ -172,108 +152,46 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     })
 }
 
-/// Reads a single varint from a protobuf wire buffer.
-fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    while *pos < buf.len() {
-        let b = buf[*pos];
-        *pos += 1;
-        val |= u64::from(b & 0x7f) << shift;
-        if b & 0x80 == 0 {
-            return Some(val);
-        }
-        shift += 7;
-        if shift >= 64 {
-            return None;
-        }
-    }
-    None
+/// Subset of DJI `djmd` (`dvtm_*.proto`) protobuf messages needed to read the recording colour profile.
+#[derive(prost::Message)]
+struct DjiDvtmPacket {
+    #[prost(message, optional, tag = "2")]
+    clip_meta: Option<DjiDvtmClipMeta>,
 }
 
-/// Finds the first length-delimited (`wire_type == 2`) sub-message for `target_field`.
-fn find_pb_bytes<'a>(buf: &'a [u8], target_field: u64) -> Option<&'a [u8]> {
-    let mut pos = 0;
-    while pos < buf.len() {
-        let tag = read_pb_varint(buf, &mut pos)?;
-        let field = tag >> 3;
-        let wt = tag & 7;
-        match wt {
-            0 => {
-                read_pb_varint(buf, &mut pos)?;
-            }
-            1 => {
-                pos = pos.checked_add(8)?;
-            }
-            2 => {
-                let len = read_pb_varint(buf, &mut pos)? as usize;
-                let end = pos.checked_add(len)?;
-                if end > buf.len() {
-                    return None;
-                }
-                let slice = &buf[pos..end];
-                pos = end;
-                if field == target_field {
-                    return Some(slice);
-                }
-            }
-            5 => {
-                pos = pos.checked_add(4)?;
-            }
-            _ => return None,
-        }
-    }
-    None
+#[derive(prost::Message)]
+struct DjiDvtmClipMeta {
+    #[prost(message, optional, tag = "4")]
+    colour_meta: Option<DjiDvtmColourMeta>,
 }
 
-/// Finds the first varint (`wire_type == 0`) value for `target_field`.
-fn find_pb_varint(buf: &[u8], target_field: u64) -> Option<u64> {
-    let mut pos = 0;
-    while pos < buf.len() {
-        let tag = read_pb_varint(buf, &mut pos)?;
-        let field = tag >> 3;
-        let wt = tag & 7;
-        match wt {
-            0 => {
-                let val = read_pb_varint(buf, &mut pos)?;
-                if field == target_field {
-                    return Some(val);
-                }
-            }
-            1 => {
-                pos = pos.checked_add(8)?;
-            }
-            2 => {
-                let len = read_pb_varint(buf, &mut pos)? as usize;
-                pos = pos.checked_add(len)?;
-            }
-            5 => {
-                pos = pos.checked_add(4)?;
-            }
-            _ => return None,
-        }
-    }
-    None
+#[derive(prost::Message)]
+struct DjiDvtmColourMeta {
+    #[prost(uint32, optional, tag = "1")]
+    color_mode: Option<u32>,
 }
 
 /// Parses a DJI `djmd` (`dvtm_*.proto`) protobuf packet to detect the recording colour profile.
 /// Field path `2 -> 4 -> 1` stores `RecordingColorProfile` (`19` = D-Log M).
-pub(crate) fn detect_dji_colour_profile_from_djmd(data: &[u8]) -> Option<DetectedColourProfile> {
-    const DJI_COLOR_MODE_D_LOG_M: u64 = 19;
-    let clip_meta = find_pb_bytes(data, 2)?;
-    let colour_meta = find_pb_bytes(clip_meta, 4)?;
-    let color_mode = find_pb_varint(colour_meta, 1)?;
+pub(crate) fn detect_dji_colour_profile_from_djmd(data: &[u8]) -> Option<ColourProfile> {
+    use prost::Message;
+
+    const DJI_COLOR_MODE_D_LOG_M: u32 = 19;
+    let packet = DjiDvtmPacket::decode(data).ok()?;
+    let color_mode = packet.clip_meta?.colour_meta?.color_mode?;
     if color_mode == DJI_COLOR_MODE_D_LOG_M {
-        Some(DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM))
+        Some(ColourProfile::DjiDLogM)
     } else {
-        Some(DetectedColourProfile::Rec709)
+        Some(ColourProfile::Rec709)
     }
 }
 
 #[cfg(feature = "ffmpeg")]
 fn detect_colour_profile_in_context(
     ictx: &mut ffmpeg_next::format::context::Input,
-) -> DetectedColourProfile {
+) -> ColourProfile {
+    // We currently only support detecting DJI D-Log M from the `djmd` stream.
+    // Everything else is assumed to be Rec.709.
     let djmd_tag = u32::from_le_bytes(*b"djmd");
     let djmd_idx = ictx.streams().find_map(|s| {
         let tag = unsafe { (*s.parameters().as_ptr()).codec_tag };
@@ -284,7 +202,7 @@ fn detect_colour_profile_in_context(
         is_djmd.then_some(s.index())
     });
     let Some(djmd_idx) = djmd_idx else {
-        return DetectedColourProfile::Rec709;
+        return ColourProfile::Rec709;
     };
 
     for (scanned, (stream, packet)) in ictx.packets().enumerate() {
@@ -300,19 +218,19 @@ fn detect_colour_profile_in_context(
             break;
         }
     }
-    DetectedColourProfile::Rec709
+    ColourProfile::Rec709
 }
 
 #[cfg(feature = "ffmpeg")]
-pub fn probe_detected_colour_profile(path: &Path) -> DetectedColourProfile {
+pub fn detect_colour_profile(path: &Path) -> ColourProfile {
     ffmpeg_next::format::input(path)
         .map(|mut ictx| detect_colour_profile_in_context(&mut ictx))
-        .unwrap_or(DetectedColourProfile::Rec709)
+        .unwrap_or(ColourProfile::Rec709)
 }
 
 #[cfg(not(feature = "ffmpeg"))]
-pub fn probe_detected_colour_profile(_path: &Path) -> DetectedColourProfile {
-    DetectedColourProfile::Rec709
+pub fn detect_colour_profile(_path: &Path) -> ColourProfile {
+    ColourProfile::Rec709
 }
 
 /// Fast metadata-only probe that extracts `creation_time` without initializing a video decoder.
@@ -396,6 +314,20 @@ pub fn compute_output_dimensions(
 }
 
 #[cfg(feature = "ffmpeg")]
+const ENCODER_CANDIDATES: &[(&str, &str, bool)] = &[
+    ("hevc_videotoolbox", "HEVC (Apple VideoToolbox)", true),
+    ("h264_videotoolbox", "H.264 (Apple VideoToolbox)", true),
+    ("hevc_nvenc", "HEVC (NVIDIA NVENC)", true),
+    ("h264_nvenc", "H.264 (NVIDIA NVENC)", true),
+    ("hevc_vaapi", "HEVC (VA-API)", true),
+    ("h264_vaapi", "H.264 (VA-API)", true),
+    ("hevc_qsv", "HEVC (Intel QuickSync)", true),
+    ("h264_qsv", "H.264 (Intel QuickSync)", true),
+    ("libx265", "HEVC (libx265 Software)", false),
+    ("libx264", "H.264 (libx264 Software)", false),
+];
+
+#[cfg(feature = "ffmpeg")]
 fn open_video_encoder(
     requested: Option<&str>,
     width: u32,
@@ -418,16 +350,8 @@ fn open_video_encoder(
 
     let candidates: Vec<&str> = if let Some(name) = requested {
         vec![name]
-    } else if cfg!(target_os = "macos") {
-        vec![
-            "hevc_videotoolbox",
-            "h264_videotoolbox",
-            "libx265",
-            "libx264",
-            "mpeg4",
-        ]
     } else {
-        vec!["libx265", "libx264", "libvpx-vp9", "mpeg4"]
+        ENCODER_CANDIDATES.iter().map(|&(name, _, _)| name).collect()
     };
 
     let mut last_err: Option<String> = None;
@@ -486,30 +410,10 @@ fn open_video_encoder(
 
 #[cfg(feature = "ffmpeg")]
 pub fn available_encoders() -> Vec<EncoderInfo> {
-    let candidates: &[(&str, &str, bool)] = if cfg!(target_os = "macos") {
-        &[
-            ("hevc_videotoolbox", "HEVC (Apple VideoToolbox)", true),
-            ("h264_videotoolbox", "H.264 (Apple VideoToolbox)", true),
-            ("libx265", "HEVC (libx265 Software)", false),
-            ("libx264", "H.264 (libx264 Software)", false),
-        ]
-    } else {
-        &[
-            ("hevc_nvenc", "HEVC (NVIDIA NVENC)", true),
-            ("h264_nvenc", "H.264 (NVIDIA NVENC)", true),
-            ("hevc_vaapi", "HEVC (VA-API)", true),
-            ("h264_vaapi", "H.264 (VA-API)", true),
-            ("hevc_qsv", "HEVC (Intel QuickSync)", true),
-            ("h264_qsv", "H.264 (Intel QuickSync)", true),
-            ("libx265", "HEVC (libx265 Software)", false),
-            ("libx264", "H.264 (libx264 Software)", false),
-        ]
-    };
-
     let fps = ffmpeg_next::Rational(30, 1);
     let tb = ffmpeg_next::Rational(1, 30);
     let mut result = Vec::new();
-    for &(name, display_name, hardware) in candidates {
+    for &(name, display_name, hardware) in ENCODER_CANDIDATES {
         if open_video_encoder(Some(name), 320, 240, fps, tb, 5, false).is_ok() {
             result.push(EncoderInfo {
                 name: name.to_string(),
@@ -670,7 +574,7 @@ pub fn transcode_video_with_progress(
         std::fs::create_dir_all(parent)?;
     }
 
-    pipeline.set_detected_colour_profile(Some(probe_detected_colour_profile(input)));
+    pipeline.set_detected_colour_profile(Some(detect_colour_profile(input)));
 
     let mut ictx = format::input(input)?;
     let mut octx = format::output(output)?;
@@ -1437,25 +1341,22 @@ mod tests {
 
     #[test]
     fn probe_video_detects_dji_dlogm_from_djmd_stream() {
-        use super::{BuiltinLut, DetectedColourProfile, detect_dji_colour_profile_from_djmd};
+        use super::{ColourProfile, detect_dji_colour_profile_from_djmd};
 
         init_ffmpeg().unwrap();
         let meta = probe_video(&test_file("wobbegong.mp4")).unwrap();
-        assert_eq!(
-            meta.detected_colour_profile,
-            DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM)
-        );
+        assert_eq!(meta.detected_colour_profile, ColourProfile::DjiDLogM);
         // Synthetic protobuf: field 2 -> field 4 -> field 1 = 0 (Normal Rec.709)
         let normal_pkt = [0x12, 0x04, 0x22, 0x02, 0x08, 0x00];
         assert_eq!(
             detect_dji_colour_profile_from_djmd(&normal_pkt),
-            Some(DetectedColourProfile::Rec709)
+            Some(ColourProfile::Rec709)
         );
         // Synthetic protobuf: field 2 -> field 4 -> field 1 = 19 (D-Log M)
         let dlogm_pkt = [0x12, 0x04, 0x22, 0x02, 0x08, 0x13];
         assert_eq!(
             detect_dji_colour_profile_from_djmd(&dlogm_pkt),
-            Some(DetectedColourProfile::Builtin(BuiltinLut::DjiDLogM))
+            Some(ColourProfile::DjiDLogM)
         );
     }
 

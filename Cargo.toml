@@ -31,6 +31,7 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync
 log = "0.4"
 png = "0.18"
 pollster = "1.0"
+prost = "0.14"
 rayon = "1.12"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }

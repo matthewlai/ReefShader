@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use reefshader_core::config::{
-    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, AspectRatio, BuiltinLut, ColourNormMethod,
-    ColourProfile, DetectedColourProfile, FixedColourNorm, OverlayFontWeight,
+    AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, AspectRatio, ColourNormMethod,
+    ColourProfile, FixedColourNorm, InputColourConfig, OverlayFontWeight,
 };
 use reefshader_core::video::EncoderInfo;
 
@@ -52,7 +52,7 @@ pub fn show_config_panel(
     subsurface_cloud: SubsurfaceCloudState<'_>,
     available_encoders: &[EncoderInfo],
     available_fonts: &[String],
-    detected_colour_profile: Option<DetectedColourProfile>,
+    detected_colour_profile: Option<ColourProfile>,
     last_colour_params: Option<FixedColourNorm>,
     last_exposure_gain: Option<f32>,
     checked_count: usize,
@@ -117,26 +117,16 @@ pub fn show_config_panel(
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut config.lut.profile,
-                                            ColourProfile::Auto,
-                                            ColourProfile::Auto.label(),
+                                            InputColourConfig::Auto,
+                                            InputColourConfig::Auto.label(),
                                         );
-                                        ui.selectable_value(
-                                            &mut config.lut.profile,
-                                            ColourProfile::Rec709,
-                                            ColourProfile::Rec709.label(),
-                                        );
-                                        for &builtin in BuiltinLut::ALL {
+                                        for &profile in ColourProfile::ALL {
                                             ui.selectable_value(
                                                 &mut config.lut.profile,
-                                                ColourProfile::Builtin(builtin),
-                                                builtin.label(),
+                                                InputColourConfig::Explicit(profile),
+                                                profile.label(),
                                             );
                                         }
-                                        ui.selectable_value(
-                                            &mut config.lut.profile,
-                                            ColourProfile::Custom,
-                                            ColourProfile::Custom.label(),
-                                        );
                                     });
                                 if config.lut.profile != prev {
                                     preview_changed = true;
@@ -147,31 +137,14 @@ pub fn show_config_panel(
 
                     ui.add_space(4.0);
                     match config.lut.profile {
-                        ColourProfile::Auto => {
+                        InputColourConfig::Auto => {
                             let detected_text = match detected_colour_profile {
                                 Some(profile) => format!("Detected: {}", profile.label()),
                                 None => "Detecting…".to_string(),
                             };
                             ui.label(RichText::new(detected_text).small().weak());
                         }
-                        ColourProfile::Rec709 => {
-                            ui.label(
-                                RichText::new("No input LUT applied (standard Rec.709).")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        ColourProfile::Builtin(builtin) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Applies bundled {} → Rec.709 LUT.",
-                                    builtin.label()
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
-                        ColourProfile::Custom => {
+                        InputColourConfig::Explicit(ColourProfile::CustomLut) => {
                             let mut path_str = config
                                 .lut
                                 .custom_path
@@ -211,6 +184,9 @@ pub fn show_config_panel(
                                     preview_changed = true;
                                 }
                             });
+                        }
+                        InputColourConfig::Explicit(profile) => {
+                            ui.label(RichText::new(profile.description()).small().weak());
                         }
                     }
                 });

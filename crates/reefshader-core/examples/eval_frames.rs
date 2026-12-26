@@ -91,7 +91,9 @@ fn main() {
             }
             "--lut" => {
                 i += 1;
-                cfg.lut.profile = reefshader_core::config::ColourProfile::Custom;
+                cfg.lut.profile = reefshader_core::config::InputColourConfig::Explicit(
+                    reefshader_core::config::ColourProfile::CustomLut,
+                );
                 cfg.lut.custom_path = Some(PathBuf::from(&args[i]));
             }
             "--colour-norm" => {

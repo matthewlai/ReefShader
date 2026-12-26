@@ -36,75 +36,64 @@ impl Default for ProcessingConfig {
     }
 }
 
-/// Bundled camera-to-Rec.709 3D LUTs shipped with ReefShader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum BuiltinLut {
-    DjiDLogM,
-}
-
-impl BuiltinLut {
-    pub const ALL: &'static [Self] = &[Self::DjiDLogM];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::DjiDLogM => "DJI D-Log M",
-        }
-    }
-
-    pub fn cli_name(self) -> &'static str {
-        match self {
-            Self::DjiDLogM => "dji-dlog-m",
-        }
-    }
-}
-
-/// Colour profile automatically detected from a video file's container metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum DetectedColourProfile {
-    #[default]
-    Rec709,
-    Builtin(BuiltinLut),
-}
-
-impl DetectedColourProfile {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Rec709 => "Rec.709",
-            Self::Builtin(lut) => lut.label(),
-        }
-    }
-}
-
-/// User-selected input colour profile / LUT mode.
+/// Concrete input colour profile of a video clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ColourProfile {
-    /// Automatically detect the camera colour profile (e.g. DJI D-Log M → bundled LUT; else Rec.709).
+    /// Standard Rec.709 input.
     #[default]
-    Auto,
-    /// Standard Rec.709 input (no LUT applied).
     Rec709,
-    /// Explicitly apply a bundled camera LUT.
-    Builtin(BuiltinLut),
-    /// Apply a user-specified `.cube` 3D LUT file.
-    Custom,
+    /// DJI D-Log M.
+    DjiDLogM,
+    /// User-specified `.cube` 3D LUT file.
+    CustomLut,
 }
 
 impl ColourProfile {
+    pub const ALL: &'static [Self] = &[Self::Rec709, Self::DjiDLogM, Self::CustomLut];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rec709 => "Rec.709",
+            Self::DjiDLogM => "DJI D-Log M",
+            Self::CustomLut => "Custom LUT (→Rec.709)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Rec709 => "No input LUT applied (standard Rec.709).",
+            Self::DjiDLogM => "Applies bundled DJI D-Log M → Rec.709 LUT.",
+            Self::CustomLut => "Applies a user-specified .cube 3D LUT. Output treated as Rec.709.",
+        }
+    }
+}
+
+/// User-selected input colour configuration (either auto-detect or an explicit `ColourProfile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum InputColourConfig {
+    /// Automatically detect the camera colour profile (e.g. DJI D-Log M; else Rec.709).
+    #[default]
+    Auto,
+    /// Explicitly use a specific `ColourProfile`.
+    Explicit(ColourProfile),
+}
+
+impl InputColourConfig {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
-            Self::Rec709 => "Rec.709",
-            Self::Builtin(lut) => lut.label(),
-            Self::Custom => "Custom",
+            Self::Explicit(profile) => profile.label(),
         }
     }
 
     pub fn parse(s: &str) -> std::result::Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "rec709" | "rec.709" | "bt709" | "none" => Ok(Self::Rec709),
-            "dji" | "dji-dlog-m" | "dlog-m" | "dlogm" => Ok(Self::Builtin(BuiltinLut::DjiDLogM)),
-            "custom" => Ok(Self::Custom),
+            "rec709" | "rec.709" | "bt709" | "none" => Ok(Self::Explicit(ColourProfile::Rec709)),
+            "dji" | "dji-dlog-m" | "dlog-m" | "dlogm" => {
+                Ok(Self::Explicit(ColourProfile::DjiDLogM))
+            }
+            "custom" => Ok(Self::Explicit(ColourProfile::CustomLut)),
             other => Err(format!(
                 "Unknown colour profile '{other}'. Supported: auto, rec709, dji-dlog-m, custom"
             )),
@@ -112,35 +101,52 @@ impl ColourProfile {
     }
 }
 
-/// Concrete LUT source resolved for a frame.
+/// Internal bundled camera-to-Rec.709 3D LUT identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BuiltinLut {
+    DjiDLogM,
+}
+
+/// Internal LUT source (bundled or user-supplied `.cube` file).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum LutSource {
+pub(crate) enum LutSource {
     Builtin(BuiltinLut),
     Custom(PathBuf),
+}
+
+/// Internal strategy for mapping an input video's colour profile into linear Rec.709 light.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LinearMapping {
+    /// Input is already Rec.709; apply Rec.709 EOTF linearization only.
+    Rec709Linearize,
+    /// Apply a 3D LUT to convert to Rec.709, then apply Rec.709 EOTF linearization.
+    LutThenRec709Linearize(LutSource),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LutConfig {
     #[serde(default)]
-    pub profile: ColourProfile,
-    /// Path to an Adobe/Resolve `.cube` 3D LUT file (used when `profile == ColourProfile::Custom`).
+    pub profile: InputColourConfig,
+    /// Path to an Adobe/Resolve `.cube` 3D LUT file (used when `profile == InputColourConfig::Explicit(ColourProfile::CustomLut)`).
     pub custom_path: Option<PathBuf>,
 }
 
 impl LutConfig {
-    /// Resolves which LUT (if any) should be applied given the video's detected colour profile.
-    pub fn resolve(
+    /// Resolves how the input colour profile should be mapped to linear light.
+    pub(crate) fn resolve_mapping(
         &self,
-        detected: Option<DetectedColourProfile>,
-    ) -> std::result::Result<Option<LutSource>, String> {
-        match self.profile {
-            ColourProfile::Rec709 => Ok(None),
-            ColourProfile::Builtin(lut) => Ok(Some(LutSource::Builtin(lut))),
-            ColourProfile::Auto => match detected {
-                Some(DetectedColourProfile::Builtin(lut)) => Ok(Some(LutSource::Builtin(lut))),
-                Some(DetectedColourProfile::Rec709) | None => Ok(None),
-            },
-            ColourProfile::Custom => {
+        detected: Option<ColourProfile>,
+    ) -> std::result::Result<LinearMapping, String> {
+        let effective = match self.profile {
+            InputColourConfig::Auto => detected.unwrap_or(ColourProfile::Rec709),
+            InputColourConfig::Explicit(profile) => profile,
+        };
+        match effective {
+            ColourProfile::Rec709 => Ok(LinearMapping::Rec709Linearize),
+            ColourProfile::DjiDLogM => Ok(LinearMapping::LutThenRec709Linearize(
+                LutSource::Builtin(BuiltinLut::DjiDLogM),
+            )),
+            ColourProfile::CustomLut => {
                 let path = self.custom_path.as_ref().ok_or_else(|| {
                     "Custom colour profile is selected, but no .cube LUT file was specified"
                         .to_string()
@@ -151,7 +157,9 @@ impl LutConfig {
                             .to_string(),
                     );
                 }
-                Ok(Some(LutSource::Custom(path.clone())))
+                Ok(LinearMapping::LutThenRec709Linearize(LutSource::Custom(
+                    path.clone(),
+                )))
             }
         }
     }
@@ -493,11 +501,11 @@ impl Default for EncodeConfig {
     }
 }
 
-pub const DEFAULT_DIVE_OVERLAY_FORMAT: &str = "dive_site_name,depth|local_time";
+pub const DEFAULT_DIVE_OVERLAY_FORMAT: &str = "dive_site_name|depth|local_date,local_time";
 pub const DEFAULT_DIVE_OVERLAY_FONT: &str = "Ubuntu (Bundled)";
 
 fn default_dive_overlay_font_scale() -> f32 {
-    1.0
+    1.1
 }
 
 fn default_dive_overlay_font_family() -> String {
