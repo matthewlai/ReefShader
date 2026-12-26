@@ -576,13 +576,14 @@ pub fn show_config_panel(
 
                     ui.add_enabled_ui(config.gyroflow.enabled, |ui| {
                         ui.add_space(4.0);
+                        let mut underwater =
+                            (config.gyroflow.light_refraction_coefficient - 1.0).abs() > 1e-6;
                         if ui
-                            .checkbox(
-                                &mut config.gyroflow.underwater,
-                                "Underwater Lens Correction",
-                            )
+                            .checkbox(&mut underwater, "Underwater Lens Correction")
                             .changed()
                         {
+                            config.gyroflow.light_refraction_coefficient =
+                                if underwater { 1.33 } else { 1.0 };
                             preview_changed = true;
                         }
 
@@ -601,12 +602,12 @@ pub fn show_config_panel(
                             .id_salt("gyroflow_advanced")
                             .default_open(false)
                             .show(ui, |ui| {
-                                ui.add_enabled_ui(config.gyroflow.underwater, |ui| {
+                                ui.add_enabled_ui(underwater, |ui| {
                                     if labeled_slider_f64(
                                         ui,
                                         "Refraction Index",
                                         &mut config.gyroflow.light_refraction_coefficient,
-                                        1.00..=1.60,
+                                        1.01..=1.60,
                                         0.01,
                                     ) {
                                         preview_changed = true;

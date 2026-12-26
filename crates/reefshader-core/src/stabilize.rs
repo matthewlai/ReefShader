@@ -52,19 +52,14 @@ impl Stabilizer {
     }
 
     fn apply_config(manager: &StabilizationManager, config: &GyroflowConfig) -> Result<()> {
-        let refraction = if config.underwater {
-            if !config.light_refraction_coefficient.is_finite()
-                || config.light_refraction_coefficient <= 0.0
-            {
-                return Err(ReefShaderError::Message(format!(
-                    "light_refraction_coefficient must be positive and finite, got {}",
-                    config.light_refraction_coefficient
-                )));
-            }
-            config.light_refraction_coefficient
-        } else {
-            1.0
-        };
+        if !config.light_refraction_coefficient.is_finite()
+            || config.light_refraction_coefficient <= 0.0
+        {
+            return Err(ReefShaderError::Message(format!(
+                "light_refraction_coefficient must be positive and finite, got {}",
+                config.light_refraction_coefficient
+            )));
+        }
 
         if !config.smoothness.is_finite() || !(0.0..=1.0).contains(&config.smoothness) {
             return Err(ReefShaderError::Message(format!(
@@ -83,7 +78,7 @@ impl Stabilizer {
 
         {
             let mut params = manager.params.write();
-            params.light_refraction_coefficient = refraction;
+            params.light_refraction_coefficient = config.light_refraction_coefficient;
             if config.adaptive_zoom < 0.0 {
                 params.adaptive_zoom_method = 0;
                 params.adaptive_zoom_window = 0.0;

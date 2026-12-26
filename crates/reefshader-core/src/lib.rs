@@ -83,11 +83,7 @@ pub fn process_video_with_progress(
             .unwrap_or_else(|| "none (gyro only)".to_string());
         log::info!(
             "Gyroflow stabilization ready (refraction={:.2}, smoothness={:.2}, lens_profile={})",
-            if config.gyroflow.underwater {
-                config.gyroflow.light_refraction_coefficient
-            } else {
-                1.0
-            },
+            config.gyroflow.light_refraction_coefficient,
             config.gyroflow.smoothness,
             profile
         );

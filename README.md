@@ -74,3 +74,12 @@ cargo run --bin reefshader -- --input dive.mp4 --output dive_corrected.mp4
 ```
 
 Run `cargo run --bin reefshader -- --help` for all options.
+
+## Acknowledgements
+
+1. Gyroflow is doing all the hard work with lens correction and stabilisation.
+2. Cross-platform GPU support is based on [wgpu](https://github.com/gfx-rs/wgpu).
+
+## Contributing
+
+Please see [CONTRIBUTING.md](CONTRIBUTING.md).

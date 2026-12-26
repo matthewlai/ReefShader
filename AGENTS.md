@@ -1,1 +1,2 @@
 * Do not introduce defaults and fallbacks for missing expected values. Prefer failing early and avoid silent failures.
+* Refer to CONTRIBUTING.md if the user asks you to autonomously write code and submit a PR.

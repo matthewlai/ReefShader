@@ -219,8 +219,11 @@ fn main() -> Result<()> {
     config.gamma.enabled = cli.enable_gamma;
     config.gamma.gamma = cli.gamma;
     config.gyroflow.enabled = cli.gyroflow;
-    config.gyroflow.underwater = cli.underwater;
-    config.gyroflow.light_refraction_coefficient = cli.refraction;
+    config.gyroflow.light_refraction_coefficient = if cli.underwater {
+        cli.refraction
+    } else {
+        1.0
+    };
     config.gyroflow.smoothness = cli.smoothness;
     config.gyroflow.adaptive_zoom = cli.adaptive_zoom;
     config.gyroflow.horizon_lock = cli.horizon_lock;

@@ -348,8 +348,7 @@ impl Default for ColourNormConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GyroflowConfig {
     pub enabled: bool,
-    pub underwater: bool,
-    /// Index of refraction relative to air (1.33 for water, 1.0 for air).
+    /// Index of refraction relative to air (1.33 for water, 1.0 for air / disabled).
     pub light_refraction_coefficient: f64,
     /// Smoothing strength (0.0 = minimal, 1.0 = maximum; default 0.7).
     pub smoothness: f64,
@@ -365,7 +364,6 @@ impl Default for GyroflowConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            underwater: true,
             light_refraction_coefficient: 1.33,
             smoothness: 0.7,
             adaptive_zoom: 4.0,
@@ -628,7 +626,6 @@ mod tests {
         assert!(cfg.colour_norm.enabled);
         assert!(cfg.gamma.enabled);
         assert!(cfg.gyroflow.enabled);
-        assert!(cfg.gyroflow.underwater);
         assert!((cfg.gyroflow.light_refraction_coefficient - 1.33).abs() < 1e-6);
         assert!((cfg.colour_norm.max_gain - 3.0).abs() < 1e-6);
         assert!((cfg.colour_norm.dehaze - 0.50).abs() < 1e-6);
