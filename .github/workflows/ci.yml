@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            bin_ext: ""
+          - name: linux
+            os: ubuntu-latest
+            bin_ext: ""
+          - name: windows
+            os: windows-latest
+            bin_ext: ".exe"
+
+    defaults:
+      run:
+        working-directory: ReefShader
+
+    steps:
+      - name: Checkout ReefShader
+        uses: actions/checkout@v4
+        with:
+          path: ReefShader
+
+      - name: Checkout gyroflow (wgpu_input)
+        uses: actions/checkout@v4
+        with:
+          repository: matthewlai/gyroflow
+          ref: wgpu_input
+          path: gyroflow
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew update
+          brew install ffmpeg pkg-config
+          BREW_PREFIX="$(brew --prefix)"
+          echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${BREW_PREFIX}/lib" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libswresample-dev \
+            libavfilter-dev \
+            libavdevice-dev \
+            libssl-dev \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            mesa-vulkan-drivers \
+            libvulkan1 \
+            vulkan-tools
+          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\libclang.dll")) {
+            throw "Expected libclang.dll at $llvmBin"
+          }
+          echo "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $assets = gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '.assets[].browser_download_url'
+          $url = ($assets | Where-Object { $_ -match 'ffmpeg-n[0-9]+\.[0-9]+-latest-win64-gpl-shared-[0-9]+\.[0-9]+\.zip$' } | Sort-Object -Descending | Select-Object -First 1)
+          if (-not $url) {
+            throw "Could not find a matching BtbN FFmpeg GPL shared release asset"
+          }
+          Write-Host "Downloading FFmpeg from $url"
+          Invoke-WebRequest -Uri $url -OutFile "C:\ffmpeg.zip"
+          Expand-Archive -Path "C:\ffmpeg.zip" -DestinationPath "C:\ffmpeg-extract"
+          $extractedDir = Get-ChildItem -Path "C:\ffmpeg-extract" -Directory | Select-Object -First 1 -ExpandProperty FullName
+          Move-Item -Path $extractedDir -Destination "C:\ffmpeg"
+          Remove-Item -Path "C:\ffmpeg.zip" -Force
+          Remove-Item -Path "C:\ffmpeg-extract" -Recurse -Force
+
+          echo "FFMPEG_DIR=C:\ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "C:\ffmpeg\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ReefShader
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin reefshader
+
+      - name: Upload CLI binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reefshader-${{ matrix.name }}
+          path: ReefShader/target/release/reefshader${{ matrix.bin_ext }}
