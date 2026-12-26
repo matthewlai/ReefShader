@@ -4,15 +4,18 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 use crate::ancuti::{AncutiTemporalState, apply_ancuti_rgb, build_pow_lut, sample_lut_01};
-use crate::ancuti_gpu::GpuAncutiEngine;
+use crate::ancuti_gpu::{GpuAncutiEngine, PixelIo};
 use crate::dehaze_gpu::GpuUdcpEngine;
 use crate::config::{
     AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, ColourNormMethod,
     ColourProfile, FixedColourNorm, LinearMapping, LutSource, ProcessingConfig,
 };
+use crate::crop::{CropRect, crop_and_resize_rgba16};
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
 use crate::lut::Lut3D;
+use crate::resize_gpu::GpuResizeEngine;
+use crate::yuv_gpu::GpuYuvEngine;
 
 const HIST_BINS: usize = 4096;
 const HIST_LEN: usize = 4 * HIST_BINS;
@@ -315,7 +318,7 @@ impl ColourPipeline {
 
         if config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti {
             return match &mut self.backend {
-                PipelineBackend::Gpu(engine) => engine.process_rgba16_ancuti(
+                PipelineBackend::Gpu(engine) => engine.process_rgba16_ancuti_inplace(
                     pixels,
                     width,
                     height,
@@ -335,9 +338,14 @@ impl ColourPipeline {
         }
 
         match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                engine.process_rgba16(pixels, width, height, config, active_lut, &mut self.state)
-            }
+            PipelineBackend::Gpu(engine) => engine.process_rgba16_inplace(
+                pixels,
+                width,
+                height,
+                config,
+                active_lut,
+                &mut self.state,
+            ),
             PipelineBackend::Cpu => process_rgba16_cpu(
                 pixels,
                 width,
@@ -346,6 +354,351 @@ impl ColourPipeline {
                 active_lut.map(|(_, l)| l),
                 &mut self.state,
             ),
+        }
+    }
+
+    /// Ensures the GPU input `RGBA16` buffer is allocated for `(width, height)` and returns
+    /// `(device, queue, in_pixels)` so an upstream GPU stage (e.g. Gyroflow `WgpuBuffer`) can
+    /// write directly into it without a CPU round-trip.
+    ///
+    /// Returns `None` if this pipeline is running on the CPU backend.
+    pub fn gpu_input_target(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Buffer)> {
+        match &mut self.backend {
+            PipelineBackend::Gpu(engine) => {
+                let _ = engine.ensure_buffers(width, height, false);
+                let bufs = engine.buffers.as_ref().unwrap();
+                Some((&engine.ctx.device, &engine.ctx.queue, &bufs.in_pixels))
+            }
+            PipelineBackend::Cpu => None,
+        }
+    }
+
+    /// Uploads a decoded FFmpeg 4:2:0 YUV frame (`YUV420P`, `YUV420P10LE`, `NV12`, `P010LE`)
+    /// onto the GPU and converts it into an `Rgba16Uint` `wgpu::Texture` for zero-copy Gyroflow
+    /// `WgpuTexture` input, while also ensuring `in_pixels` is allocated as Gyroflow's
+    /// `WgpuBuffer` output target.
+    ///
+    /// Returns `None` if running on CPU or if the frame's pixel format is unsupported.
+    #[cfg(feature = "ffmpeg")]
+    pub fn upload_yuv_for_stabilizer(
+        &mut self,
+        frame: &ffmpeg_next::frame::Video,
+    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture, &wgpu::Buffer)> {
+        let (fmt, w, h, full_range, y_data, y_stride, u_data, u_stride, v_data) =
+            crate::yuv_gpu::extract_ffmpeg_yuv_planes(frame)?;
+        match &mut self.backend {
+            PipelineBackend::Gpu(engine) => {
+                let _ = engine.ensure_buffers(w, h, false);
+                let yuv = engine
+                    .yuv
+                    .get_or_insert_with(|| GpuYuvEngine::new(&engine.ctx.device));
+                let tex = yuv.convert_to_texture(
+                    &engine.ctx.device,
+                    &engine.ctx.queue,
+                    w,
+                    h,
+                    fmt,
+                    full_range,
+                    y_data,
+                    y_stride,
+                    u_data,
+                    u_stride,
+                    v_data,
+                );
+                let bufs = engine.buffers.as_ref().unwrap();
+                Some((&engine.ctx.device, &engine.ctx.queue, tex, &bufs.in_pixels))
+            }
+            PipelineBackend::Cpu => None,
+        }
+    }
+
+    /// Uploads a decoded FFmpeg 4:2:0 YUV frame onto the GPU and converts it directly into this
+    /// pipeline's `in_pixels` `RGBA16` storage buffer (for use when stabilization is disabled).
+    ///
+    /// Returns `true` if uploaded and converted on GPU, or `false` if running on CPU or the
+    /// pixel format is unsupported.
+    #[cfg(feature = "ffmpeg")]
+    pub fn upload_yuv_to_gpu_input(&mut self, frame: &ffmpeg_next::frame::Video) -> bool {
+        let Some((fmt, w, h, full_range, y_data, y_stride, u_data, u_stride, v_data)) =
+            crate::yuv_gpu::extract_ffmpeg_yuv_planes(frame)
+        else {
+            return false;
+        };
+        match &mut self.backend {
+            PipelineBackend::Gpu(engine) => {
+                let _ = engine.ensure_buffers(w, h, false);
+                let yuv = engine
+                    .yuv
+                    .get_or_insert_with(|| GpuYuvEngine::new(&engine.ctx.device));
+                let bufs = engine.buffers.as_ref().unwrap();
+                yuv.convert_to_buffer(
+                    &engine.ctx.device,
+                    &engine.ctx.queue,
+                    w,
+                    h,
+                    fmt,
+                    full_range,
+                    y_data,
+                    y_stride,
+                    u_data,
+                    u_stride,
+                    v_data,
+                    &bufs.in_pixels,
+                );
+                true
+            }
+            PipelineBackend::Cpu => false,
+        }
+    }
+
+    /// Processes a full-resolution `RGBA16` frame that is already resident in this pipeline's
+    /// GPU input buffer (populated via [`Self::gpu_input_target`]) through colour correction
+    /// and antialiased Catmull-Rom crop/resize into `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_gpu_input_and_crop_rgba16(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        crop: CropRect,
+        dst: &mut Vec<u16>,
+        dst_w: u32,
+        dst_h: u32,
+        config: &ProcessingConfig,
+    ) -> Result<()> {
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid image dimensions for GPU colour/crop processing: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+        if !crop.x0.is_finite()
+            || !crop.y0.is_finite()
+            || !crop.width.is_finite()
+            || !crop.height.is_finite()
+            || crop.width <= 0.0
+            || crop.height <= 0.0
+        {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid crop rectangle: {crop:?}"
+            )));
+        }
+
+        let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
+        dst.resize(dst_len, 0);
+
+        let needs_resize = !crop.is_identity() || src_w != dst_w || src_h != dst_h;
+        let resize_target = needs_resize.then_some((crop, dst_w, dst_h));
+
+        let mapping = config
+            .lut
+            .resolve_mapping(self.detected_colour_profile)
+            .map_err(ReefShaderError::Message)?;
+        let active_lut: Option<(&LutSource, &Lut3D)> = match mapping {
+            LinearMapping::Rec709Linearize => None,
+            LinearMapping::LutThenRec709Linearize(source) => {
+                let needs_load = self
+                    .lut_cache
+                    .as_ref()
+                    .is_none_or(|(cached_src, _)| cached_src != &source);
+                if needs_load {
+                    let lut = Lut3D::load_source(&source)?;
+                    self.lut_cache = Some((source, lut));
+                }
+                self.lut_cache.as_ref().map(|(s, l)| (s, l))
+            }
+        };
+
+        let is_ancuti =
+            config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti;
+
+        match &mut self.backend {
+            PipelineBackend::Gpu(engine) => {
+                let matches = engine
+                    .buffers
+                    .as_ref()
+                    .is_some_and(|b| b.width == src_w && b.height == src_h);
+                if !matches {
+                    return Err(ReefShaderError::Message(format!(
+                        "GPU input buffer was not prepared for {src_w}x{src_h}; call gpu_input_target() first"
+                    )));
+                }
+                if is_ancuti {
+                    engine.process_rgba16_ancuti_io(
+                        PixelIo::GpuInput(dst),
+                        src_w,
+                        src_h,
+                        resize_target,
+                        config,
+                        active_lut,
+                        &mut self.state,
+                    )
+                } else {
+                    engine.process_rgba16_inner(
+                        PixelIo::GpuInput(dst),
+                        src_w,
+                        src_h,
+                        resize_target,
+                        config,
+                        active_lut,
+                        &mut self.state,
+                    )
+                }
+            }
+            PipelineBackend::Cpu => Err(ReefShaderError::Message(
+                "process_gpu_input_and_crop_rgba16 called on CPU colour pipeline".to_string(),
+            )),
+        }
+    }
+
+    /// Processes a full-resolution `RGBA16` frame (`src`, `src_w × src_h`) through colour
+    /// correction and then crops + resizes to `(dst_w × dst_h)` into `dst` using antialiased
+    /// Catmull-Rom filtering.
+    ///
+    /// On the GPU backend, the crop/resize runs directly on GPU memory before readback so only
+    /// the output dimensions are read back to CPU. On CPU, it uses `fast_image_resize` (NEON +
+    /// rayon).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_and_crop_rgba16(
+        &mut self,
+        src: &[u16],
+        src_w: u32,
+        src_h: u32,
+        crop: CropRect,
+        dst: &mut Vec<u16>,
+        dst_w: u32,
+        dst_h: u32,
+        config: &ProcessingConfig,
+    ) -> Result<()> {
+        let expected_src = (src_w as usize) * (src_h as usize) * 4;
+        if src.len() != expected_src {
+            return Err(ReefShaderError::Message(format!(
+                "Pixel buffer length mismatch: got {}, expected {} ({}x{} RGBA16)",
+                src.len(),
+                expected_src,
+                src_w,
+                src_h
+            )));
+        }
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid image dimensions for colour/crop processing: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+        if !crop.x0.is_finite()
+            || !crop.y0.is_finite()
+            || !crop.width.is_finite()
+            || !crop.height.is_finite()
+            || crop.width <= 0.0
+            || crop.height <= 0.0
+        {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid crop rectangle: {crop:?}"
+            )));
+        }
+
+        let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
+        dst.resize(dst_len, 0);
+
+        let needs_resize = !crop.is_identity() || src_w != dst_w || src_h != dst_h;
+        let resize_target = needs_resize.then_some((crop, dst_w, dst_h));
+
+        let mapping = config
+            .lut
+            .resolve_mapping(self.detected_colour_profile)
+            .map_err(ReefShaderError::Message)?;
+        let active_lut: Option<(&LutSource, &Lut3D)> = match mapping {
+            LinearMapping::Rec709Linearize => None,
+            LinearMapping::LutThenRec709Linearize(source) => {
+                let needs_load = self
+                    .lut_cache
+                    .as_ref()
+                    .is_none_or(|(cached_src, _)| cached_src != &source);
+                if needs_load {
+                    let lut = Lut3D::load_source(&source)?;
+                    self.lut_cache = Some((source, lut));
+                }
+                self.lut_cache.as_ref().map(|(s, l)| (s, l))
+            }
+        };
+
+        let is_ancuti =
+            config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti;
+
+        match &mut self.backend {
+            PipelineBackend::Gpu(engine) => {
+                if is_ancuti {
+                    engine.process_rgba16_ancuti(
+                        src,
+                        dst,
+                        src_w,
+                        src_h,
+                        resize_target,
+                        config,
+                        active_lut,
+                        &mut self.state,
+                    )
+                } else {
+                    engine.process_rgba16(
+                        src,
+                        dst,
+                        src_w,
+                        src_h,
+                        resize_target,
+                        config,
+                        active_lut,
+                        &mut self.state,
+                    )
+                }
+            }
+            PipelineBackend::Cpu => {
+                if !needs_resize {
+                    dst.copy_from_slice(src);
+                    if is_ancuti {
+                        process_rgba16_ancuti(
+                            dst,
+                            src_w,
+                            src_h,
+                            config,
+                            active_lut.map(|(_, l)| l),
+                            &mut self.state,
+                        )
+                    } else {
+                        process_rgba16_cpu(
+                            dst,
+                            src_w,
+                            src_h,
+                            config,
+                            active_lut.map(|(_, l)| l),
+                            &mut self.state,
+                        )
+                    }
+                } else {
+                    let mut full = src.to_vec();
+                    if is_ancuti {
+                        process_rgba16_ancuti(
+                            &mut full,
+                            src_w,
+                            src_h,
+                            config,
+                            active_lut.map(|(_, l)| l),
+                            &mut self.state,
+                        )?;
+                    } else {
+                        process_rgba16_cpu(
+                            &mut full,
+                            src_w,
+                            src_h,
+                            config,
+                            active_lut.map(|(_, l)| l),
+                            &mut self.state,
+                        )?;
+                    }
+                    crop_and_resize_rgba16(&full, src_w, src_h, crop, dst, dst_w, dst_h)
+                }
+            }
         }
     }
 }
@@ -847,6 +1200,8 @@ struct GpuColourEngine {
     buffers: Option<GpuBuffers>,
     ancuti: Option<GpuAncutiEngine>,
     udcp: Option<GpuUdcpEngine>,
+    resize: Option<GpuResizeEngine>,
+    yuv: Option<GpuYuvEngine>,
 }
 
 impl GpuColourEngine {
@@ -983,14 +1338,53 @@ impl GpuColourEngine {
             buffers: None,
             ancuti: None,
             udcp: None,
+            resize: None,
+            yuv: None,
         })
     }
 
-    fn process_rgba16_ancuti(
+    fn process_rgba16_ancuti_inplace(
         &mut self,
         pixels: &mut [u16],
         width: u32,
         height: u32,
+        config: &ProcessingConfig,
+        active_lut: Option<(&LutSource, &Lut3D)>,
+        state: &mut ColourState,
+    ) -> Result<()> {
+        self.process_rgba16_ancuti_io(PixelIo::InPlace(pixels), width, height, None, config, active_lut, state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_rgba16_ancuti(
+        &mut self,
+        src_pixels: &[u16],
+        dst_pixels: &mut [u16],
+        width: u32,
+        height: u32,
+        resize_target: Option<(CropRect, u32, u32)>,
+        config: &ProcessingConfig,
+        active_lut: Option<(&LutSource, &Lut3D)>,
+        state: &mut ColourState,
+    ) -> Result<()> {
+        self.process_rgba16_ancuti_io(
+            PixelIo::Separate(src_pixels, dst_pixels),
+            width,
+            height,
+            resize_target,
+            config,
+            active_lut,
+            state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_rgba16_ancuti_io(
+        &mut self,
+        io: PixelIo<'_>,
+        width: u32,
+        height: u32,
+        resize_target: Option<(CropRect, u32, u32)>,
         config: &ProcessingConfig,
         active_lut: Option<(&LutSource, &Lut3D)>,
         state: &mut ColourState,
@@ -1000,6 +1394,15 @@ impl GpuColourEngine {
         let ancuti = self
             .ancuti
             .get_or_insert_with(|| GpuAncutiEngine::new(&self.ctx.device));
+        let resize = match resize_target {
+            Some((crop, dst_w, dst_h)) => {
+                let r = self
+                    .resize
+                    .get_or_insert_with(|| GpuResizeEngine::new(&self.ctx.device));
+                Some((r, crop, dst_w, dst_h))
+            }
+            None => None,
+        };
         let bufs = self.buffers.as_ref().unwrap();
         let (wb_gains, fixed_params) = ancuti.process_rgba16(
             &self.ctx.device,
@@ -1008,9 +1411,10 @@ impl GpuColourEngine {
             &bufs.out_pixels,
             &bufs.out_staging,
             &self.lut_buf,
-            pixels,
+            io,
             width,
             height,
+            resize,
             config,
             active_lut.map(|(_, l)| l),
             &mut state.ancuti_state,
@@ -1176,7 +1580,11 @@ impl GpuColourEngine {
         self.buffers.as_ref().unwrap()
     }
 
-    fn read_buffer<T: Pod>(&self, staging: &wgpu::Buffer, dst: &mut [T]) -> Result<()> {
+    fn read_buffer_device<T: Pod>(
+        device: &wgpu::Device,
+        staging: &wgpu::Buffer,
+        dst: &mut [T],
+    ) -> Result<()> {
         let slice = staging.slice(..);
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
@@ -1185,8 +1593,7 @@ impl GpuColourEngine {
                 ready_cb.store(true, std::sync::atomic::Ordering::Release);
             }
         });
-        self.ctx
-            .device
+        device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
@@ -1208,11 +1615,52 @@ impl GpuColourEngine {
         Ok(())
     }
 
-    fn process_rgba16(
+    fn read_buffer<T: Pod>(&self, staging: &wgpu::Buffer, dst: &mut [T]) -> Result<()> {
+        Self::read_buffer_device(&self.ctx.device, staging, dst)
+    }
+
+    fn process_rgba16_inplace(
         &mut self,
         pixels: &mut [u16],
         width: u32,
         height: u32,
+        config: &ProcessingConfig,
+        active_lut: Option<(&LutSource, &Lut3D)>,
+        state: &mut ColourState,
+    ) -> Result<()> {
+        self.process_rgba16_inner(PixelIo::InPlace(pixels), width, height, None, config, active_lut, state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_rgba16(
+        &mut self,
+        src_pixels: &[u16],
+        dst_pixels: &mut [u16],
+        width: u32,
+        height: u32,
+        resize_target: Option<(CropRect, u32, u32)>,
+        config: &ProcessingConfig,
+        active_lut: Option<(&LutSource, &Lut3D)>,
+        state: &mut ColourState,
+    ) -> Result<()> {
+        self.process_rgba16_inner(
+            PixelIo::Separate(src_pixels, dst_pixels),
+            width,
+            height,
+            resize_target,
+            config,
+            active_lut,
+            state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_rgba16_inner(
+        &mut self,
+        mut io: PixelIo<'_>,
+        width: u32,
+        height: u32,
+        resize_target: Option<(CropRect, u32, u32)>,
         config: &ProcessingConfig,
         active_lut: Option<(&LutSource, &Lut3D)>,
         state: &mut ColourState,
@@ -1252,9 +1700,11 @@ impl GpuColourEngine {
         let _ = self.ensure_buffers(width, height, lut_rebound || t_map_rebound);
         let bufs = self.buffers.as_ref().unwrap();
 
-        self.ctx
-            .queue
-            .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(pixels));
+        if let Some(src) = io.src() {
+            self.ctx
+                .queue
+                .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(src));
+        }
 
         let (dehaze_enabled, dehaze_w, dehaze_h, veiling_light) = if dehaze_active {
             let udcp = self
@@ -1392,16 +1842,35 @@ impl GpuColourEngine {
             cpass.set_bind_group(0, &bufs.bind_group, &[]);
             cpass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
-        encoder.copy_buffer_to_buffer(
-            &bufs.out_pixels,
-            0,
-            &bufs.out_staging,
-            0,
-            (width as u64) * (height as u64) * 8,
-        );
-        self.ctx.queue.submit(Some(encoder.finish()));
-
-        self.read_buffer(&bufs.out_staging, pixels)?;
+        if let Some((crop, dst_w, dst_h)) = resize_target {
+            let out_buf_ref = &self.buffers.as_ref().unwrap().out_pixels;
+            let resizer = self
+                .resize
+                .get_or_insert_with(|| GpuResizeEngine::new(&self.ctx.device));
+            let staging = resizer.encode_crop_and_resize(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &mut encoder,
+                out_buf_ref,
+                width,
+                height,
+                crop,
+                dst_w,
+                dst_h,
+            );
+            self.ctx.queue.submit(Some(encoder.finish()));
+            Self::read_buffer_device(&self.ctx.device, staging, io.dst_mut())?;
+        } else {
+            encoder.copy_buffer_to_buffer(
+                &bufs.out_pixels,
+                0,
+                &bufs.out_staging,
+                0,
+                (width as u64) * (height as u64) * 8,
+            );
+            self.ctx.queue.submit(Some(encoder.finish()));
+            self.read_buffer(&bufs.out_staging, io.dst_mut())?;
+        }
         Ok(())
     }
 }

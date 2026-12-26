@@ -14,6 +14,7 @@ bundle-lens-profiles = ["gyroflow-core/bundle-lens-profiles"]
 ab_glyph.workspace = true
 bytemuck.workspace = true
 epaint_default_fonts.workspace = true
+fast_image_resize.workspace = true
 ffmpeg-next = { workspace = true, optional = true }
 gyroflow-core.workspace = true
 image.workspace = true

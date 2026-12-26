@@ -326,6 +326,154 @@ impl Stabilizer {
         Ok(())
     }
 
+    /// Stabilizes a single tightly-packed `RGBA64LE` (`RGBA16`) frame from CPU `src`
+    /// directly into a caller-owned `wgpu::Buffer` on `(device, queue)`, avoiding any
+    /// GPU→CPU readback between Gyroflow and the downstream GPU colour pipeline.
+    ///
+    /// Requires `(dst_size.0 * 8) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0` and
+    /// `dst_buf` to have `wgpu::BufferUsages::COPY_DST`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stabilize_rgba16_to_wgpu_buffer(
+        &self,
+        timestamp_us: i64,
+        frame_idx: usize,
+        src: &mut [u16],
+        src_size: (u32, u32),
+        dst_buf: &wgpu::Buffer,
+        dst_size: (u32, u32),
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<()> {
+        let (src_w, src_h) = (src_size.0 as usize, src_size.1 as usize);
+        let (dst_w, dst_h) = (dst_size.0 as usize, dst_size.1 as usize);
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid frame dimensions for stabilization: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+
+        let expected_src = src_w * src_h * 4;
+        if src.len() != expected_src {
+            return Err(ReefShaderError::Message(format!(
+                "Stabilizer input buffer mismatch: got {}, expected {} ({}x{} RGBA16)",
+                src.len(),
+                expected_src,
+                src_w,
+                src_h
+            )));
+        }
+
+        let dst_stride = dst_w * 8;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        if dst_stride % align != 0 {
+            return Err(ReefShaderError::Message(format!(
+                "WgpuBuffer output stride {dst_stride} (width {dst_w}) is not a multiple of COPY_BYTES_PER_ROW_ALIGNMENT ({align})"
+            )));
+        }
+
+        let required_dst_bytes = (dst_stride * dst_h) as u64;
+        if dst_buf.size() < required_dst_bytes {
+            return Err(ReefShaderError::Message(format!(
+                "Stabilizer WgpuBuffer output too small: got {} bytes, need {} ({dst_w}x{dst_h} RGBA16)",
+                dst_buf.size(),
+                required_dst_bytes
+            )));
+        }
+
+        let mut buffers = Buffers {
+            input: BufferDescription {
+                size: (src_w, src_h, src_w * 8),
+                data: BufferSource::Cpu {
+                    buffer: bytemuck::cast_slice_mut(src),
+                },
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (dst_w, dst_h, dst_stride),
+                data: BufferSource::WgpuBuffer {
+                    buffer: dst_buf,
+                    device,
+                    queue,
+                },
+                ..Default::default()
+            },
+        };
+
+        self.manager
+            .process_pixels::<RGBA16>(timestamp_us, Some(frame_idx), &mut buffers)?;
+
+        Ok(())
+    }
+
+    /// Stabilizes a GPU-resident `Rgba16Uint` `wgpu::Texture` (`TEXTURE_BINDING`) directly into
+    /// a caller-owned `wgpu::Buffer` (`COPY_DST`) on `(device, queue)` with zero CPU transfers.
+    ///
+    /// Uses `texture_copy: false` on input so Gyroflow samples `src_tex` directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stabilize_wgpu_texture_to_wgpu_buffer(
+        &self,
+        timestamp_us: i64,
+        frame_idx: usize,
+        src_tex: &wgpu::Texture,
+        src_size: (u32, u32),
+        dst_buf: &wgpu::Buffer,
+        dst_size: (u32, u32),
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<()> {
+        let (src_w, src_h) = (src_size.0 as usize, src_size.1 as usize);
+        let (dst_w, dst_h) = (dst_size.0 as usize, dst_size.1 as usize);
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid frame dimensions for stabilization: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+
+        let dst_stride = dst_w * 8;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        if dst_stride % align != 0 {
+            return Err(ReefShaderError::Message(format!(
+                "WgpuBuffer output stride {dst_stride} (width {dst_w}) is not a multiple of COPY_BYTES_PER_ROW_ALIGNMENT ({align})"
+            )));
+        }
+
+        let required_dst_bytes = (dst_stride * dst_h) as u64;
+        if dst_buf.size() < required_dst_bytes {
+            return Err(ReefShaderError::Message(format!(
+                "Stabilizer WgpuBuffer output too small: got {} bytes, need {} ({dst_w}x{dst_h} RGBA16)",
+                dst_buf.size(),
+                required_dst_bytes
+            )));
+        }
+
+        let mut buffers = Buffers {
+            input: BufferDescription {
+                size: (src_w, src_h, src_w * 8),
+                data: BufferSource::WgpuTexture {
+                    texture: src_tex,
+                    device,
+                    queue,
+                },
+                texture_copy: false,
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (dst_w, dst_h, dst_stride),
+                data: BufferSource::WgpuBuffer {
+                    buffer: dst_buf,
+                    device,
+                    queue,
+                },
+                ..Default::default()
+            },
+        };
+
+        self.manager
+            .process_pixels::<RGBA16>(timestamp_us, Some(frame_idx), &mut buffers)?;
+
+        Ok(())
+    }
+
     pub fn has_gyro_data(&self) -> bool {
         !self.manager.gyro.read().quaternions.is_empty()
     }
@@ -425,6 +573,109 @@ mod tests {
         assert!(
             dst.iter().any(|&v| v > 0 && v < 65535 && v % 257 != 0),
             "output should retain full 16-bit precision without 8-bit quantization"
+        );
+    }
+
+    #[test]
+    fn gpu_wgpu_buffer_handoff_matches_cpu_handoff() {
+        init_ffmpeg().unwrap();
+        let path = test_file("wobbegong.mp4");
+        let meta = probe_video(&path).unwrap();
+        let cfg = GyroflowConfig::default();
+
+        let stab = Stabilizer::new(&cfg, false).unwrap();
+        stab.prepare(
+            &path,
+            meta.duration_ms,
+            meta.fps,
+            meta.frame_count,
+            (meta.width as usize, meta.height as usize),
+            (meta.width as usize, meta.height as usize),
+            &cfg,
+        )
+        .unwrap();
+
+        let (w, h) = (meta.width, meta.height);
+        let mut src = vec![0u16; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                src[idx] = ((x * 97 + y * 13) % 65535) as u16;
+                src[idx + 1] = ((y * 131 + x * 7) % 65535) as u16;
+                src[idx + 2] = (((x ^ y) * 53) % 65535) as u16;
+                src[idx + 3] = 65535;
+            }
+        }
+
+        let proc_cfg = crate::config::ProcessingConfig::default();
+        let mut pipeline = crate::colour::ColourPipeline::new(false).unwrap();
+
+        // 1. CPU round-trip path: Gyroflow GPU -> CPU -> Colour GPU -> CPU
+        let mut src_cpu_path = src.clone();
+        let mut stab_cpu_out = vec![0u16; src.len()];
+        stab.stabilize_rgba16(
+            3_000_000,
+            150,
+            &mut src_cpu_path,
+            (w, h),
+            &mut stab_cpu_out,
+            (w, h),
+        )
+        .unwrap();
+        let mut out_cpu_path = Vec::new();
+        pipeline
+            .process_and_crop_rgba16(
+                &stab_cpu_out,
+                w,
+                h,
+                crate::crop::CropRect::FULL,
+                &mut out_cpu_path,
+                w,
+                h,
+                &proc_cfg,
+            )
+            .unwrap();
+
+        // Reset temporal state so both paths compute identical colour normalization.
+        pipeline.reset_temporal_state();
+
+        // 2. Direct GPU handoff path: Gyroflow GPU -> WgpuBuffer -> Colour GPU -> CPU
+        let mut src_gpu_path = src;
+        let (device, queue, in_buf) = pipeline.gpu_input_target(w, h).unwrap();
+        stab.stabilize_rgba16_to_wgpu_buffer(
+            3_000_000,
+            150,
+            &mut src_gpu_path,
+            (w, h),
+            in_buf,
+            (w, h),
+            device,
+            queue,
+        )
+        .unwrap();
+        let mut out_gpu_path = Vec::new();
+        pipeline
+            .process_gpu_input_and_crop_rgba16(
+                w,
+                h,
+                crate::crop::CropRect::FULL,
+                &mut out_gpu_path,
+                w,
+                h,
+                &proc_cfg,
+            )
+            .unwrap();
+
+        assert_eq!(out_gpu_path.len(), out_cpu_path.len());
+        let max_diff = out_gpu_path
+            .iter()
+            .zip(out_cpu_path.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_diff, 0,
+            "Direct WgpuBuffer handoff should match CPU handoff bit-for-bit, max_diff={max_diff}"
         );
     }
 

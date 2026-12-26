@@ -10,8 +10,11 @@ pub mod gpu;
 pub mod lut;
 pub mod overlay;
 pub mod preview;
+mod resize_gpu;
 pub mod stabilize;
 pub mod video;
+pub(crate) mod yuv;
+mod yuv_gpu;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -54,19 +57,6 @@ pub fn process_video_with_progress(
         meta.frame_count
     );
 
-    let (out_w, out_h) = video::compute_output_dimensions(meta.width, meta.height, config)?;
-    let crop_rect = crop::compute_crop_rect(
-        meta.width,
-        meta.height,
-        config.output.aspect_ratio,
-        &config.crop,
-    )?;
-    let stab_out = if crop_rect.is_identity() {
-        (out_w as usize, out_h as usize)
-    } else {
-        (meta.width as usize, meta.height as usize)
-    };
-
     let stabilizer = if config.gyroflow.enabled {
         let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
         stab.prepare(
@@ -75,7 +65,7 @@ pub fn process_video_with_progress(
             meta.fps,
             meta.frame_count,
             (meta.width as usize, meta.height as usize),
-            stab_out,
+            (meta.width as usize, meta.height as usize),
             &config.gyroflow,
         )?;
         let profile = stab

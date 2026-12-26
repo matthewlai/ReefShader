@@ -33,18 +33,21 @@ impl GpuContext {
         );
 
         let adapter_limits = adapter.limits();
-        let mut limits = wgpu::Limits::default();
+        let mut limits = wgpu::Limits::default().using_resolution(adapter_limits.clone());
         limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
         limits.max_buffer_size = adapter_limits.max_buffer_size;
+
+        let optional_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("reefshader-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: optional_features,
                 required_limits: limits,
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
+                ..Default::default()
             })
             .await?;
 

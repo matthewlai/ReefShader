@@ -256,7 +256,7 @@ fn stretch_and_input1(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// Reusable 5-tap separable Gaussian blur on packed f16 RGB (full-res)
+// Reusable 5-tap separable Gaussian blur on packed f16 RGB (L1-cached direct reads)
 // ============================================================================
 @group(1) @binding(0) var<storage, read> blur_src: array<u32>;
 @group(1) @binding(1) var<storage, read_write> blur_dst: array<u32>;
@@ -271,8 +271,7 @@ fn blur_rgb_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let w = i32(params.width);
-    let max_x = w - 1;
+    let max_x = i32(params.width) - 1;
     let row = gid.y * params.width;
     let x = i32(gid.x);
 
@@ -290,43 +289,73 @@ fn blur_rgb_h(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn blur_rgb_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn blur9_rgb_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let h = i32(params.height);
-    let max_y = h - 1;
-    let y = i32(gid.y);
-    let w = params.width;
+    let max_x = i32(params.width) - 1;
+    let row = gid.y * params.width;
+    let x = i32(gid.x);
 
-    let p0 = load_blur_src(u32(clamp(y - 2, 0, max_y)) * w + gid.x);
-    let p1 = load_blur_src(u32(clamp(y - 1, 0, max_y)) * w + gid.x);
-    let p2 = load_blur_src(gid.y * w + gid.x);
-    let p3 = load_blur_src(u32(clamp(y + 1, 0, max_y)) * w + gid.x);
-    let p4 = load_blur_src(u32(clamp(y + 2, 0, max_y)) * w + gid.x);
+    let p0 = load_blur_src(row + u32(clamp(x - 4, 0, max_x)));
+    let p1 = load_blur_src(row + u32(clamp(x - 3, 0, max_x)));
+    let p2 = load_blur_src(row + u32(clamp(x - 2, 0, max_x)));
+    let p3 = load_blur_src(row + u32(clamp(x - 1, 0, max_x)));
+    let p4 = load_blur_src(row + gid.x);
+    let p5 = load_blur_src(row + u32(clamp(x + 1, 0, max_x)));
+    let p6 = load_blur_src(row + u32(clamp(x + 2, 0, max_x)));
+    let p7 = load_blur_src(row + u32(clamp(x + 3, 0, max_x)));
+    let p8 = load_blur_src(row + u32(clamp(x + 4, 0, max_x)));
 
-    let acc = (p0 + p4) * (1.0 / 16.0) + (p1 + p3) * (4.0 / 16.0) + p2 * (6.0 / 16.0);
-    let off = (gid.y * w + gid.x) * 2u;
+    let acc = (p0 + p8) * (1.0 / 256.0)
+            + (p1 + p7) * (8.0 / 256.0)
+            + (p2 + p6) * (28.0 / 256.0)
+            + (p3 + p5) * (56.0 / 256.0)
+            + p4 * (70.0 / 256.0);
+    let off = (row + gid.x) * 2u;
     let pk = pack_rgb16f(acc);
     blur_dst[off] = pk.x;
     blur_dst[off + 1u] = pk.y;
 }
 
 // ============================================================================
-// Pass 4c: Unsharp mask -> Input 2
+// Fused Pass 4c: Vertical 9-tap blur + Unsharp mask -> Input 2
 // ============================================================================
 @group(1) @binding(0) var<storage, read> usm_src: array<u32>;
-@group(1) @binding(1) var<storage, read> usm_blur: array<u32>;
+@group(1) @binding(1) var<storage, read> usm_blur_h: array<u32>;
 @group(1) @binding(2) var<storage, read_write> usm_dst: array<u32>;
 
+fn load_usm_blur_h(idx: u32) -> vec3<f32> {
+    let off = idx * 2u;
+    return unpack_rgb16f(usm_blur_h[off], usm_blur_h[off + 1u]);
+}
+
 @compute @workgroup_size(16, 16, 1)
-fn unsharp_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn blur9_v_and_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let off = (gid.y * params.width + gid.x) * 2u;
+    let max_y = i32(params.height) - 1;
+    let y = i32(gid.y);
+    let w = params.width;
+
+    let p0 = load_usm_blur_h(u32(clamp(y - 4, 0, max_y)) * w + gid.x);
+    let p1 = load_usm_blur_h(u32(clamp(y - 3, 0, max_y)) * w + gid.x);
+    let p2 = load_usm_blur_h(u32(clamp(y - 2, 0, max_y)) * w + gid.x);
+    let p3 = load_usm_blur_h(u32(clamp(y - 1, 0, max_y)) * w + gid.x);
+    let p4 = load_usm_blur_h(gid.y * w + gid.x);
+    let p5 = load_usm_blur_h(u32(clamp(y + 1, 0, max_y)) * w + gid.x);
+    let p6 = load_usm_blur_h(u32(clamp(y + 2, 0, max_y)) * w + gid.x);
+    let p7 = load_usm_blur_h(u32(clamp(y + 3, 0, max_y)) * w + gid.x);
+    let p8 = load_usm_blur_h(u32(clamp(y + 4, 0, max_y)) * w + gid.x);
+    let b = (p0 + p8) * (1.0 / 256.0)
+          + (p1 + p7) * (8.0 / 256.0)
+          + (p2 + p6) * (28.0 / 256.0)
+          + (p3 + p5) * (56.0 / 256.0)
+          + p4 * (70.0 / 256.0);
+
+    let off = (gid.y * w + gid.x) * 2u;
     let s = unpack_rgb16f(usm_src[off], usm_src[off + 1u]);
-    let b = unpack_rgb16f(usm_blur[off], usm_blur[off + 1u]);
     let out_c = clamp(s + params.sharpen_strength * (s - b), vec3<f32>(0.0), vec3<f32>(1.0));
     let pk = pack_rgb16f(out_c);
     usm_dst[off] = pk.x;
@@ -334,7 +363,7 @@ fn unsharp_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// Pass 5: Weight map computation (sRGB -> Lab + mean Lab + saliency + Lap + Sat)
+// Pass 5: Weight map computation (fused blur_v -> Lab + mean Lab + saliency + Lap + Sat)
 // ============================================================================
 fn srgb_to_lin_ch(c: f32) -> f32 {
     if (c <= 0.04045) {
@@ -447,11 +476,25 @@ fn luma_of(rgb: vec3<f32>) -> f32 {
     return 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn combine_weight(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.width || gid.y >= params.height) {
-        return;
-    }
+fn sample_cw_sal(x: u32, y: u32) -> f32 {
+    let sw = params.dst_w;
+    let sh = params.dst_h;
+    let fx = f32(x) * 0.5;
+    let fy = f32(y) * 0.5;
+    let x0 = min(u32(floor(fx)), sw - 1u);
+    let y0 = min(u32(floor(fy)), sh - 1u);
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let wx = fx - f32(x0);
+    let wy = fy - f32(y0);
+    let s00 = cw_sal[y0 * sw + x0];
+    let s10 = cw_sal[y0 * sw + x1];
+    let s01 = cw_sal[y1 * sw + x0];
+    let s11 = cw_sal[y1 * sw + x1];
+    return mix(mix(s00, s10, wx), mix(s01, s11, wx), wy);
+}
+
+fn compute_raw_weight(gid: vec3<u32>) -> f32 {
     let w = params.width;
     let h = params.height;
     let x = gid.x;
@@ -477,23 +520,30 @@ fn combine_weight(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let max_sal = bitcast<f32>(cw_max_bits[0]);
     let inv_sal = select(0.0, 1.0 / max_sal, max_sal > 1e-6);
-    let w_sal = cw_sal[idx] * inv_sal;
+    let w_sal = sample_cw_sal(x, y) * inv_sal;
 
-    cw_out[idx] = w_lap + w_sal + w_sat;
+    return w_lap + w_sal + w_sat;
 }
 
-@group(1) @binding(0) var<storage, read_write> nw_w1: array<f32>;
-@group(1) @binding(1) var<storage, read> nw_w2: array<f32>;
-
 @compute @workgroup_size(16, 16, 1)
-fn normalize_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn combine_weight(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
     let idx = gid.y * params.width + gid.x;
-    let a = nw_w1[idx] + 0.1;
-    let b = nw_w2[idx] + 0.1;
-    nw_w1[idx] = a / max(a + b, 1e-6);
+    cw_out[idx] = compute_raw_weight(gid);
+}
+
+// Fused combine_weight for Input 2 + normalize into cw_out (which holds raw_w1).
+@compute @workgroup_size(16, 16, 1)
+fn combine_weight_and_normalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let idx = gid.y * params.width + gid.x;
+    let a = cw_out[idx] + 0.1;
+    let b = compute_raw_weight(gid) + 0.1;
+    cw_out[idx] = a / max(a + b, 1e-6);
 }
 
 // ============================================================================

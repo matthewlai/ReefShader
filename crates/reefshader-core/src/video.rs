@@ -467,25 +467,6 @@ pub(crate) fn copy_frame_to_rgba16_buf(
 }
 
 #[cfg(feature = "ffmpeg")]
-fn copy_rgba16_buf_to_frame(
-    src: &[u16],
-    width: u32,
-    height: u32,
-    frame: &mut ffmpeg_next::frame::Video,
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let row_u16s = w * 4;
-    let stride = frame.stride(0);
-    let dst_bytes = frame.data_mut(0);
-    for y in 0..h {
-        let src_row = &src[y * row_u16s..(y + 1) * row_u16s];
-        let dst_row = &mut dst_bytes[y * stride..y * stride + row_u16s * 2];
-        dst_row.copy_from_slice(bytemuck::cast_slice(src_row));
-    }
-}
-
-#[cfg(feature = "ffmpeg")]
 pub(crate) fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
@@ -703,23 +684,9 @@ pub fn transcode_video_with_progress(
 
     let mut to_rgba_scaler: Option<scaling::Context> = None;
     let mut to_rgba_src: Option<(ffmpeg_next::format::Pixel, u32, u32)> = None;
-    let mut raw_sbs_scaler: Option<scaling::Context> = None;
-    let mut raw_sbs_src: Option<(ffmpeg_next::format::Pixel, u32, u32)> = None;
-    let mut to_yuv_scaler = scaling::Context::get(
-        ffmpeg_next::format::Pixel::RGBA64LE,
-        out_w,
-        out_h,
-        ffmpeg_next::format::Pixel::YUV420P,
-        out_w,
-        out_h,
-        scaling::Flags::BILINEAR,
-    )?;
-    configure_sws_bt709(&mut to_yuv_scaler, true, false);
 
     let mut decoded = frame::Video::empty();
     let mut src_rgba_frame: Option<frame::Video> = None;
-    let mut out_rgba_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
-    let mut raw_sbs_frame = frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
     let mut yuv_frame = frame::Video::new(ffmpeg_next::format::Pixel::YUV420P, out_w, out_h);
     yuv_frame.set_color_space(ffmpeg_next::color::Space::BT709);
     yuv_frame.set_color_range(ffmpeg_next::color::Range::MPEG);
@@ -731,14 +698,14 @@ pub fn transcode_video_with_progress(
     config.crop.validate()?;
 
     let mut src_rgba_buf: Vec<u16> = Vec::new();
-    let mut stab_out_buf: Vec<u16> = Vec::new();
+    let mut full_rgba_buf: Vec<u16> = Vec::new();
     let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     let mut raw_sbs_buf: Vec<u16> = Vec::new();
 
-    // When stabilizing with side-by-side enabled, run colour correction on the full stabilized
-    // frame and overlay the raw unstabilized left half afterwards.
+    // Always run colour correction on the full frame without side-by-side splitting so white
+    // balance and exposure match the uncropped preview; overlay the raw left half after crop.
     let mut colour_config = config.clone();
-    if stabilizer.is_some() && config.output.side_by_side {
+    if config.output.side_by_side {
         colour_config.output.side_by_side = false;
     }
 
@@ -760,6 +727,16 @@ pub fn transcode_video_with_progress(
     let mut last_pts: Option<i64> = None;
     let mut first_pts_us: Option<i64> = None;
     let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
+
+    let do_prof = std::env::var("REEFSHADER_PROFILE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    let mut prof_sws_in_ms = 0.0f64;
+    let mut prof_stab_ms = 0.0f64;
+    let mut prof_colour_ms = 0.0f64;
+    let mut prof_overlay_ms = 0.0f64;
+    let mut prof_sws_out_ms = 0.0f64;
+    let mut prof_encode_ms = 0.0f64;
 
     let drain_encoded = |enc: &mut ffmpeg_next::encoder::Video,
                          octx: &mut format::context::Output|
@@ -801,181 +778,240 @@ pub fn transcode_video_with_progress(
                 config.output.aspect_ratio,
                 &config.crop,
             )?;
-            let needs_crop = !crop_rect.is_identity();
 
-            if let Some(stab) = stabilizer {
-                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                    let mut scaler = scaling::Context::get(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        ffmpeg_next::format::Pixel::RGBA64LE,
-                        src_w,
-                        src_h,
-                        scaling::Flags::BILINEAR,
-                    )?;
-                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-                    configure_sws_bt709(&mut scaler, src_full, true);
-                    to_rgba_scaler = Some(scaler);
-                    src_rgba_frame =
-                        Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
-                    to_rgba_src = Some((src_fmt, src_w, src_h));
+            let can_use_gpu_yuv = !config.force_cpu
+                && !config.output.side_by_side
+                && pipeline.backend() == ColourBackend::Wgpu;
+            let stride_aligned =
+                (src_w as usize * 8) % (wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) == 0;
+
+            let mut handled_on_gpu = false;
+            if can_use_gpu_yuv {
+                if let Some(stab) = stabilizer {
+                    if stride_aligned {
+                        let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                        let base = *first_pts_us.get_or_insert(us);
+                        if us < base {
+                            return Err(ReefShaderError::Message(format!(
+                                "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
+                            )));
+                        }
+                        let frame_ts_us = us - base;
+
+                        let t_sws_in = Instant::now();
+                        if let Some((device, queue, src_tex, dst_buf)) =
+                            pipeline.upload_yuv_for_stabilizer(&decoded)
+                        {
+                            if do_prof {
+                                prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            let t_stab = Instant::now();
+                            stab.stabilize_wgpu_texture_to_wgpu_buffer(
+                                frame_ts_us,
+                                frames_processed,
+                                src_tex,
+                                (src_w, src_h),
+                                dst_buf,
+                                (src_w, src_h),
+                                device,
+                                queue,
+                            )?;
+                            if do_prof {
+                                prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            let t_col = Instant::now();
+                            pipeline.process_gpu_input_and_crop_rgba16(
+                                src_w,
+                                src_h,
+                                crop_rect,
+                                &mut out_rgba_buf,
+                                out_w,
+                                out_h,
+                                &colour_config,
+                            )?;
+                            if do_prof {
+                                prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            handled_on_gpu = true;
+                        }
+                    }
+                } else {
+                    let t_sws_in = Instant::now();
+                    if pipeline.upload_yuv_to_gpu_input(&decoded) {
+                        if do_prof {
+                            prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        let t_col = Instant::now();
+                        pipeline.process_gpu_input_and_crop_rgba16(
+                            src_w,
+                            src_h,
+                            crop_rect,
+                            &mut out_rgba_buf,
+                            out_w,
+                            out_h,
+                            &colour_config,
+                        )?;
+                        if do_prof {
+                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        handled_on_gpu = true;
+                    }
+                }
+            }
+
+            if !handled_on_gpu {
+                let t_sws_in = Instant::now();
+                if !crate::yuv::yuv_frame_to_rgba16(&decoded, &mut src_rgba_buf) {
+                    if to_rgba_src != Some((src_fmt, src_w, src_h)) {
+                        let mut scaler = scaling::Context::get(
+                            src_fmt,
+                            src_w,
+                            src_h,
+                            ffmpeg_next::format::Pixel::RGBA64LE,
+                            src_w,
+                            src_h,
+                            scaling::Flags::BILINEAR,
+                        )?;
+                        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
+                        configure_sws_bt709(&mut scaler, src_full, true);
+                        to_rgba_scaler = Some(scaler);
+                        src_rgba_frame =
+                            Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
+                        to_rgba_src = Some((src_fmt, src_w, src_h));
+                    }
+
+                    let src_frame = src_rgba_frame.as_mut().unwrap();
+                    to_rgba_scaler
+                        .as_mut()
+                        .unwrap()
+                        .run(&decoded, src_frame)?;
+                    copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+                }
+                if do_prof {
+                    prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;
                 }
 
-                let src_frame = src_rgba_frame.as_mut().unwrap();
-                to_rgba_scaler
-                    .as_mut()
-                    .unwrap()
-                    .run(&decoded, src_frame)?;
-                copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+                if let Some(stab) = stabilizer {
+                    let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                    let base = *first_pts_us.get_or_insert(us);
+                    if us < base {
+                        return Err(ReefShaderError::Message(format!(
+                            "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
+                        )));
+                    }
+                    let frame_ts_us = us - base;
 
-                let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
-                let base = *first_pts_us.get_or_insert(us);
-                if us < base {
-                    return Err(ReefShaderError::Message(format!(
-                        "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
-                    )));
-                }
-                let frame_ts_us = us - base;
+                    let use_gpu_handoff = !config.force_cpu
+                        && pipeline.backend() == ColourBackend::Wgpu
+                        && stride_aligned;
 
-                if needs_crop {
-                    stab_out_buf.resize((src_w as usize) * (src_h as usize) * 4, 0);
-                    stab.stabilize_rgba16(
-                        frame_ts_us,
-                        frames_processed,
-                        &mut src_rgba_buf,
-                        (src_w, src_h),
-                        &mut stab_out_buf,
-                        (src_w, src_h),
-                    )?;
-                    crate::crop::crop_and_resize_rgba16(
-                        &stab_out_buf,
+                    if use_gpu_handoff {
+                        let t_stab = Instant::now();
+                        let (device, queue, in_buf) = pipeline
+                            .gpu_input_target(src_w, src_h)
+                            .expect("Wgpu colour pipeline must provide GPU input target");
+                        stab.stabilize_rgba16_to_wgpu_buffer(
+                            frame_ts_us,
+                            frames_processed,
+                            &mut src_rgba_buf,
+                            (src_w, src_h),
+                            in_buf,
+                            (src_w, src_h),
+                            device,
+                            queue,
+                        )?;
+                        if do_prof {
+                            prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        let t_col = Instant::now();
+                        pipeline.process_gpu_input_and_crop_rgba16(
+                            src_w,
+                            src_h,
+                            crop_rect,
+                            &mut out_rgba_buf,
+                            out_w,
+                            out_h,
+                            &colour_config,
+                        )?;
+                        if do_prof {
+                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
+                        }
+                    } else {
+                        let t_stab = Instant::now();
+                        full_rgba_buf.resize(src_rgba_buf.len(), 0);
+                        stab.stabilize_rgba16(
+                            frame_ts_us,
+                            frames_processed,
+                            &mut src_rgba_buf,
+                            (src_w, src_h),
+                            &mut full_rgba_buf,
+                            (src_w, src_h),
+                        )?;
+                        if do_prof {
+                            prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        let t_col = Instant::now();
+                        pipeline.process_and_crop_rgba16(
+                            &full_rgba_buf,
+                            src_w,
+                            src_h,
+                            crop_rect,
+                            &mut out_rgba_buf,
+                            out_w,
+                            out_h,
+                            &colour_config,
+                        )?;
+                        if do_prof {
+                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
+                        }
+                    }
+                } else {
+                    let t_col = Instant::now();
+                    pipeline.process_and_crop_rgba16(
+                        &src_rgba_buf,
                         src_w,
                         src_h,
                         crop_rect,
                         &mut out_rgba_buf,
                         out_w,
                         out_h,
+                        &colour_config,
                     )?;
-                } else {
-                    stab.stabilize_rgba16(
-                        frame_ts_us,
-                        frames_processed,
-                        &mut src_rgba_buf,
-                        (src_w, src_h),
-                        &mut out_rgba_buf,
-                        (out_w, out_h),
-                    )?;
-                }
-
-                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_config)?;
-
-                if config.output.side_by_side {
-                    if needs_crop {
-                        crate::crop::crop_and_resize_rgba16(
-                            &src_rgba_buf,
-                            src_w,
-                            src_h,
-                            crop_rect,
-                            &mut raw_sbs_buf,
-                            out_w,
-                            out_h,
-                        )?;
-                        overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
-                    } else if src_w == out_w && src_h == out_h {
-                        overlay_left_half_rgba16(&src_rgba_buf, &mut out_rgba_buf, out_w, out_h);
-                    } else {
-                        if raw_sbs_src != Some((src_fmt, src_w, src_h)) {
-                            raw_sbs_scaler = Some(scaling::Context::get(
-                                src_fmt,
-                                src_w,
-                                src_h,
-                                ffmpeg_next::format::Pixel::RGBA64LE,
-                                out_w,
-                                out_h,
-                                scaling::Flags::BILINEAR,
-                            )?);
-                            raw_sbs_src = Some((src_fmt, src_w, src_h));
-                        }
-                        raw_sbs_scaler
-                            .as_mut()
-                            .unwrap()
-                            .run(&decoded, &mut raw_sbs_frame)?;
-                        copy_frame_to_rgba16_buf(&raw_sbs_frame, out_w, out_h, &mut raw_sbs_buf);
-                        overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
+                    if do_prof {
+                        prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
-            } else if needs_crop {
-                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                    let mut scaler = scaling::Context::get(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        ffmpeg_next::format::Pixel::RGBA64LE,
-                        src_w,
-                        src_h,
-                        scaling::Flags::BILINEAR,
-                    )?;
-                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-                    configure_sws_bt709(&mut scaler, src_full, true);
-                    to_rgba_scaler = Some(scaler);
-                    src_rgba_frame =
-                        Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
-                    to_rgba_src = Some((src_fmt, src_w, src_h));
-                }
+            }
 
-                let src_frame = src_rgba_frame.as_mut().unwrap();
-                to_rgba_scaler
-                    .as_mut()
-                    .unwrap()
-                    .run(&decoded, src_frame)?;
-                copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+            if config.output.side_by_side {
                 crate::crop::crop_and_resize_rgba16(
                     &src_rgba_buf,
                     src_w,
                     src_h,
                     crop_rect,
-                    &mut out_rgba_buf,
+                    &mut raw_sbs_buf,
                     out_w,
                     out_h,
                 )?;
-                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
-            } else {
-                if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                    let mut scaler = scaling::Context::get(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        ffmpeg_next::format::Pixel::RGBA64LE,
-                        out_w,
-                        out_h,
-                        scaling::Flags::BILINEAR,
-                    )?;
-                    let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-                    configure_sws_bt709(&mut scaler, src_full, true);
-                    to_rgba_scaler = Some(scaler);
-                    to_rgba_src = Some((src_fmt, src_w, src_h));
-                }
-
-                to_rgba_scaler
-                    .as_mut()
-                    .unwrap()
-                    .run(&decoded, &mut out_rgba_frame)?;
-
-                copy_frame_to_rgba16_buf(&out_rgba_frame, out_w, out_h, &mut out_rgba_buf);
-                pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
+                overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
             }
 
             if let Some(ov) = overlay.as_deref_mut() {
+                let t_ov = Instant::now();
                 let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
                 let base = *first_pts_us.get_or_insert(us);
                 let frame_time_secs = ((us - base).max(0) as f64) / 1_000_000.0;
                 ov.composite_rgba16(&mut out_rgba_buf, out_w, out_h, frame_time_secs)?;
+                if do_prof {
+                    prof_overlay_ms += t_ov.elapsed().as_secs_f64() * 1000.0;
+                }
             }
 
-            copy_rgba16_buf_to_frame(&out_rgba_buf, out_w, out_h, &mut out_rgba_frame);
-
-            to_yuv_scaler.run(&out_rgba_frame, &mut yuv_frame)?;
+            let t_sws_out = Instant::now();
+            crate::yuv::rgba16_to_yuv420p_frame(&out_rgba_buf, out_w, out_h, &mut yuv_frame);
+            if do_prof {
+                prof_sws_out_ms += t_sws_out.elapsed().as_secs_f64() * 1000.0;
+            }
 
             let mut pts = src_ts.rescale(in_video_tb, enc_time_base);
             if let Some(prev) = last_pts {
@@ -991,8 +1027,12 @@ pub fn transcode_video_with_progress(
             }
             yuv_frame.set_kind(picture::Type::None);
 
+            let t_enc = Instant::now();
             enc.send_frame(&yuv_frame)?;
             drain_encoded(enc, octx)?;
+            if do_prof {
+                prof_encode_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
+            }
 
             frames_processed += 1;
             if frames_processed % 100 == 0 {
@@ -1088,6 +1128,34 @@ pub fn transcode_video_with_progress(
         )));
     }
 
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    if do_prof {
+        let n = frames_processed as f64;
+        let total_ms = elapsed_secs * 1000.0 / n;
+        let accounted = (prof_sws_in_ms
+            + prof_stab_ms
+            + prof_colour_ms
+            + prof_overlay_ms
+            + prof_sws_out_ms
+            + prof_encode_ms)
+            / n;
+        eprintln!(
+            "\n=== Video Pipeline Profile (avg over {} frames, {}x{}) ===",
+            frames_processed, out_w, out_h
+        );
+        eprintln!("  sws_scale in + copy:  {:6.2} ms", prof_sws_in_ms / n);
+        eprintln!("  Gyroflow stabilize:   {:6.2} ms", prof_stab_ms / n);
+        eprintln!("  Colour + GPU resize:  {:6.2} ms", prof_colour_ms / n);
+        if prof_overlay_ms > 0.0 {
+            eprintln!("  Dive overlay:         {:6.2} ms", prof_overlay_ms / n);
+        }
+        eprintln!("  copy + sws_scale out: {:6.2} ms", prof_sws_out_ms / n);
+        eprintln!("  FFmpeg encode + mux:  {:6.2} ms", prof_encode_ms / n);
+        eprintln!("  Decode + misc:        {:6.2} ms", (total_ms - accounted).max(0.0));
+        eprintln!("  TOTAL per frame:      {:6.2} ms ({:.1} fps)", total_ms, 1000.0 / total_ms);
+        eprintln!("==========================================================");
+    }
+
     Ok(ProcessSummary {
         frames_processed,
         width: out_w,
@@ -1095,7 +1163,7 @@ pub fn transcode_video_with_progress(
         encoder_name,
         colour_backend: pipeline.backend(),
         stabilized: stabilizer.is_some(),
-        elapsed_secs: start.elapsed().as_secs_f64(),
+        elapsed_secs,
     })
 }
 

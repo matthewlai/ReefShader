@@ -308,7 +308,8 @@ impl PreviewSession {
                         dst_h,
                         flags,
                     )?;
-                    let src_full = frame_to_scale.color_range() == ffmpeg_next::color::Range::JPEG;
+                    let src_full =
+                        self.decoded_frame.color_range() == ffmpeg_next::color::Range::JPEG;
                     crate::video::configure_sws_bt709(&mut scaler, src_full, true);
                     self.to_rgba_scaler = Some(scaler);
                     self.src_rgba_frame = Some(frame::Video::new(
@@ -470,20 +471,50 @@ impl PreviewSession {
 
             self.stab_src_scratch.resize(raw.rgba16.len(), 0);
             self.stab_src_scratch.copy_from_slice(&raw.rgba16);
-            self.out_rgba_buf
-                .resize((out_w as usize) * (out_h as usize) * 4, 0);
-
-            cached_stab.stabilizer.stabilize_rgba16(
-                timestamp_us,
-                frame_index,
-                &mut self.stab_src_scratch,
-                (src_w, src_h),
-                &mut self.out_rgba_buf,
-                (out_w, out_h),
-            )?;
-
             pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
-            pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
+
+            let use_gpu_handoff = !config.force_cpu
+                && pipeline.backend() == crate::colour::ColourBackend::Wgpu
+                && (out_w as usize * 8) % (wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) == 0;
+
+            if use_gpu_handoff {
+                let (device, queue, in_buf) = pipeline
+                    .gpu_input_target(out_w, out_h)
+                    .expect("Wgpu colour pipeline must provide GPU input target");
+                cached_stab.stabilizer.stabilize_rgba16_to_wgpu_buffer(
+                    timestamp_us,
+                    frame_index,
+                    &mut self.stab_src_scratch,
+                    (src_w, src_h),
+                    in_buf,
+                    (out_w, out_h),
+                    device,
+                    queue,
+                )?;
+                pipeline.process_gpu_input_and_crop_rgba16(
+                    out_w,
+                    out_h,
+                    CropRect::FULL,
+                    &mut self.out_rgba_buf,
+                    out_w,
+                    out_h,
+                    &preview_colour_cfg,
+                )?;
+            } else {
+                self.out_rgba_buf
+                    .resize((out_w as usize) * (out_h as usize) * 4, 0);
+
+                cached_stab.stabilizer.stabilize_rgba16(
+                    timestamp_us,
+                    frame_index,
+                    &mut self.stab_src_scratch,
+                    (src_w, src_h),
+                    &mut self.out_rgba_buf,
+                    (out_w, out_h),
+                )?;
+
+                pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
+            }
 
             crop_and_resize_rgba16(
                 &raw.rgba16,
@@ -718,12 +749,11 @@ pub fn export_snapshot_jpeg(
     let src_h = decoded.height();
     let frame_index = ((frame_ts_us as f64 / 1_000_000.0) * meta.fps).round() as usize;
     let crop_rect = compute_crop_rect(src_w, src_h, config.output.aspect_ratio, &config.crop)?;
-    let needs_crop = !crop_rect.is_identity();
 
     let mut out_rgba_buf = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     pipeline.reset_temporal_state();
 
-    if config.gyroflow.enabled {
+    {
         let mut to_src_rgba = scaling::Context::get(
             src_fmt,
             src_w,
@@ -741,155 +771,67 @@ pub fn export_snapshot_jpeg(
         let mut src_rgba_buf = Vec::new();
         crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
 
-        let stab_out = if needs_crop {
-            (src_w as usize, src_h as usize)
-        } else {
-            (out_w as usize, out_h as usize)
-        };
-        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
-        stab.prepare(
-            input,
-            meta.duration_ms,
-            meta.fps,
-            meta.frame_count,
-            (src_w as usize, src_h as usize),
-            stab_out,
-            &config.gyroflow,
-        )?;
+        let mut colour_cfg = config.clone();
+        if config.output.side_by_side {
+            colour_cfg.output.side_by_side = false;
+        }
 
-        if needs_crop {
-            let mut stab_out_buf = vec![0u16; (src_w as usize) * (src_h as usize) * 4];
+        if config.gyroflow.enabled {
+            let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
+            stab.prepare(
+                input,
+                meta.duration_ms,
+                meta.fps,
+                meta.frame_count,
+                (src_w as usize, src_h as usize),
+                (src_w as usize, src_h as usize),
+                &config.gyroflow,
+            )?;
+            let mut full_rgba_buf = vec![0u16; src_rgba_buf.len()];
             stab.stabilize_rgba16(
                 frame_ts_us,
                 frame_index,
                 &mut src_rgba_buf,
                 (src_w, src_h),
-                &mut stab_out_buf,
+                &mut full_rgba_buf,
                 (src_w, src_h),
             )?;
-            crop_and_resize_rgba16(
-                &stab_out_buf,
+            pipeline.process_and_crop_rgba16(
+                &full_rgba_buf,
                 src_w,
                 src_h,
                 crop_rect,
                 &mut out_rgba_buf,
                 out_w,
                 out_h,
+                &colour_cfg,
             )?;
         } else {
-            stab.stabilize_rgba16(
-                frame_ts_us,
-                frame_index,
-                &mut src_rgba_buf,
-                (src_w, src_h),
+            pipeline.process_and_crop_rgba16(
+                &src_rgba_buf,
+                src_w,
+                src_h,
+                crop_rect,
                 &mut out_rgba_buf,
-                (out_w, out_h),
+                out_w,
+                out_h,
+                &colour_cfg,
             )?;
         }
 
-        let mut colour_cfg = config.clone();
         if config.output.side_by_side {
-            colour_cfg.output.side_by_side = false;
+            let mut raw_sbs_buf = Vec::new();
+            crop_and_resize_rgba16(
+                &src_rgba_buf,
+                src_w,
+                src_h,
+                crop_rect,
+                &mut raw_sbs_buf,
+                out_w,
+                out_h,
+            )?;
+            crate::video::overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
         }
-        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, &colour_cfg)?;
-
-        if config.output.side_by_side {
-            if needs_crop {
-                let mut raw_sbs_buf = Vec::new();
-                crop_and_resize_rgba16(
-                    &src_rgba_buf,
-                    src_w,
-                    src_h,
-                    crop_rect,
-                    &mut raw_sbs_buf,
-                    out_w,
-                    out_h,
-                )?;
-                crate::video::overlay_left_half_rgba16(
-                    &raw_sbs_buf,
-                    &mut out_rgba_buf,
-                    out_w,
-                    out_h,
-                );
-            } else if src_w == out_w && src_h == out_h {
-                crate::video::overlay_left_half_rgba16(
-                    &src_rgba_buf,
-                    &mut out_rgba_buf,
-                    out_w,
-                    out_h,
-                );
-            } else {
-                let mut raw_sbs_scaler = scaling::Context::get(
-                    src_fmt,
-                    src_w,
-                    src_h,
-                    ffmpeg_next::format::Pixel::RGBA64LE,
-                    out_w,
-                    out_h,
-                    scaling::Flags::BILINEAR,
-                )?;
-                let mut raw_sbs_frame =
-                    frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
-                raw_sbs_scaler.run(&decoded, &mut raw_sbs_frame)?;
-                let mut raw_sbs_buf = Vec::new();
-                crate::video::copy_frame_to_rgba16_buf(
-                    &raw_sbs_frame,
-                    out_w,
-                    out_h,
-                    &mut raw_sbs_buf,
-                );
-                crate::video::overlay_left_half_rgba16(
-                    &raw_sbs_buf,
-                    &mut out_rgba_buf,
-                    out_w,
-                    out_h,
-                );
-            }
-        }
-    } else if needs_crop {
-        let mut to_src_rgba = scaling::Context::get(
-            src_fmt,
-            src_w,
-            src_h,
-            ffmpeg_next::format::Pixel::RGBA64LE,
-            src_w,
-            src_h,
-            scaling::Flags::BILINEAR,
-        )?;
-        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-        crate::video::configure_sws_bt709(&mut to_src_rgba, src_full, true);
-        let mut src_rgba_frame =
-            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h);
-        to_src_rgba.run(&decoded, &mut src_rgba_frame)?;
-        let mut src_rgba_buf = Vec::new();
-        crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
-        crop_and_resize_rgba16(
-            &src_rgba_buf,
-            src_w,
-            src_h,
-            crop_rect,
-            &mut out_rgba_buf,
-            out_w,
-            out_h,
-        )?;
-        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
-    } else {
-        let mut to_out_rgba = scaling::Context::get(
-            src_fmt,
-            src_w,
-            src_h,
-            ffmpeg_next::format::Pixel::RGBA64LE,
-            out_w,
-            out_h,
-            scaling::Flags::BILINEAR,
-        )?;
-        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-        crate::video::configure_sws_bt709(&mut to_out_rgba, src_full, true);
-        let mut out_rgba_frame =
-            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, out_w, out_h);
-        to_out_rgba.run(&decoded, &mut out_rgba_frame)?;
-        crate::video::copy_frame_to_rgba16_buf(&out_rgba_frame, out_w, out_h, &mut out_rgba_buf);
-        pipeline.process_rgba16(&mut out_rgba_buf, out_w, out_h, config)?;
     }
 
     if config.dive_overlay.enabled {

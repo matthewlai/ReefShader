@@ -1,6 +1,7 @@
 //! wgpu GPU compute backend for Ancuti et al. (2018) underwater enhancement.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -9,11 +10,104 @@ use crate::ancuti::{
     validate_ancuti_config,
 };
 use crate::config::{FixedColourNorm, ProcessingConfig};
+use crate::crop::CropRect;
 use crate::error::{ReefShaderError, Result};
 use crate::lut::Lut3D;
+use crate::resize_gpu::GpuResizeEngine;
 
 const HIST_BINS: usize = 1024;
 const MAX_PARAM_SLOTS: usize = 96;
+const TS_SLOTS: u32 = 32;
+
+fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("REEFSHADER_PROFILE")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[derive(Default)]
+struct AncutiProfileAccum {
+    frames: usize,
+    wall_upload_ms: f64,
+    wall_sync1_ms: f64,
+    wall_sync2_ms: f64,
+    wall_sync3_ms: f64,
+    wall_stage345_encode_ms: f64,
+    wall_stage345_submit_readback_ms: f64,
+    wall_total_ms: f64,
+    // GPU hardware timestamps (when TIMESTAMP_QUERY is available)
+    gpu_pass1_unpack_lut_ms: f64,
+    gpu_pass2_compensate_ms: f64,
+    gpu_pass3_wb_hist_ms: f64,
+    gpu_stage3_ms: f64,
+    gpu_stage4_w1_ms: f64,
+    gpu_stage4_w2_ms: f64,
+    gpu_stage4_norm_ms: f64,
+    gpu_stage5_ds_ms: f64,
+    gpu_stage5_base_ms: f64,
+    gpu_stage5_rec_ms: f64,
+    gpu_resize_ms: f64,
+}
+
+impl Drop for AncutiProfileAccum {
+    fn drop(&mut self) {
+        if self.frames == 0 || !profile_enabled() {
+            return;
+        }
+        let n = self.frames as f64;
+        eprintln!(
+            "\n=== Ancuti GPU Profile (avg over {} frames) ===",
+            self.frames
+        );
+        eprintln!("  Wall-clock breakdown:");
+        eprintln!("    Upload src_pixels:       {:6.2} ms", self.wall_upload_ms / n);
+        eprintln!("    Sync 1 (unpack+LUT):     {:6.2} ms", self.wall_sync1_ms / n);
+        eprintln!("    Sync 2 (compensate):     {:6.2} ms", self.wall_sync2_ms / n);
+        eprintln!("    Sync 3 (WB + hist):      {:6.2} ms", self.wall_sync3_ms / n);
+        eprintln!("    Stage 3-5 CPU encode:    {:6.2} ms", self.wall_stage345_encode_ms / n);
+        eprintln!("    Stage 3-5 GPU+readback:  {:6.2} ms", self.wall_stage345_submit_readback_ms / n);
+        eprintln!("    TOTAL Ancuti+resize:     {:6.2} ms", self.wall_total_ms / n);
+        let gpu_sum = (self.gpu_pass1_unpack_lut_ms
+            + self.gpu_pass2_compensate_ms
+            + self.gpu_pass3_wb_hist_ms
+            + self.gpu_stage3_ms
+            + self.gpu_stage4_w1_ms
+            + self.gpu_stage4_w2_ms
+            + self.gpu_stage4_norm_ms
+            + self.gpu_stage5_ds_ms
+            + self.gpu_stage5_base_ms
+            + self.gpu_stage5_rec_ms
+            + self.gpu_resize_ms)
+            / n;
+        if gpu_sum > 0.0 {
+            eprintln!("  GPU hardware timestamps:");
+            eprintln!("    Pass 1 (unpack + LUT):   {:6.2} ms", self.gpu_pass1_unpack_lut_ms / n);
+            eprintln!("    Pass 2 (compensate):     {:6.2} ms", self.gpu_pass2_compensate_ms / n);
+            eprintln!("    Pass 3 (WB + hist):      {:6.2} ms", self.gpu_pass3_wb_hist_ms / n);
+            eprintln!("    Stage 3 (stretch+blur+USM): {:5.2} ms", self.gpu_stage3_ms / n);
+            eprintln!("    Stage 4a (weight map 1): {:6.2} ms", self.gpu_stage4_w1_ms / n);
+            eprintln!("    Stage 4b (weight map 2): {:6.2} ms", self.gpu_stage4_w2_ms / n);
+            eprintln!("    Stage 4c (normalize):    {:6.2} ms", self.gpu_stage4_norm_ms / n);
+            eprintln!("    Stage 5a (downsample):   {:6.2} ms", self.gpu_stage5_ds_ms / n);
+            eprintln!("    Stage 5b (base blend):   {:6.2} ms", self.gpu_stage5_base_ms / n);
+            eprintln!("    Stage 5c (reconstruct):  {:6.2} ms", self.gpu_stage5_rec_ms / n);
+            if self.gpu_resize_ms > 0.0 {
+                eprintln!("    GPU Catmull-Rom resize:  {:6.2} ms", self.gpu_resize_ms / n);
+            }
+            eprintln!("    TOTAL GPU compute:       {:6.2} ms", gpu_sum);
+        }
+        eprintln!("===============================================\n");
+    }
+}
+
+struct TimestampProfiler {
+    query_set: wgpu::QuerySet,
+    resolve_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -82,13 +176,12 @@ pub(crate) struct GpuAncutiEngine {
     compensate_and_sum: wgpu::ComputePipeline,
     wb_and_hist: wgpu::ComputePipeline,
     stretch_and_input1: wgpu::ComputePipeline,
-    blur_rgb_h: wgpu::ComputePipeline,
-    blur_rgb_v: wgpu::ComputePipeline,
-    unsharp_mask: wgpu::ComputePipeline,
+    blur9_rgb_h: wgpu::ComputePipeline,
+    blur9_v_and_unsharp: wgpu::ComputePipeline,
     lab_and_sum: wgpu::ComputePipeline,
     saliency_and_max: wgpu::ComputePipeline,
     combine_weight: wgpu::ComputePipeline,
-    normalize_weights: wgpu::ComputePipeline,
+    combine_weight_and_normalize: wgpu::ComputePipeline,
     downsample_rgb_h: wgpu::ComputePipeline,
     downsample_rgb_v: wgpu::ComputePipeline,
     downsample_scalar_h: wgpu::ComputePipeline,
@@ -99,6 +192,8 @@ pub(crate) struct GpuAncutiEngine {
     pyramid_reconstruct_and_pack: wgpu::ComputePipeline,
 
     buffers: Option<AncutiGpuBuffers>,
+    ts_prof: Option<TimestampProfiler>,
+    prof: AncutiProfileAccum,
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -167,6 +262,31 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Bu
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
+}
+
+pub(crate) enum PixelIo<'a> {
+    InPlace(&'a mut [u16]),
+    Separate(&'a [u16], &'a mut [u16]),
+    /// Input pixels are already resident in `in_pixels` on the GPU; skip CPU upload and read back into `dst`.
+    GpuInput(&'a mut [u16]),
+}
+
+impl<'a> PixelIo<'a> {
+    pub(crate) fn src(&self) -> Option<&[u16]> {
+        match self {
+            Self::InPlace(buf) => Some(buf),
+            Self::Separate(src, _) => Some(src),
+            Self::GpuInput(_) => None,
+        }
+    }
+
+    pub(crate) fn dst_mut(&mut self) -> &mut [u16] {
+        match self {
+            Self::InPlace(buf) => buf,
+            Self::Separate(_, dst) => dst,
+            Self::GpuInput(dst) => dst,
+        }
+    }
 }
 
 impl GpuAncutiEngine {
@@ -271,21 +391,14 @@ impl GpuAncutiEngine {
             &[storage_entry(0, false), storage_entry(1, false)],
             "stretch_and_input1",
         );
-        let blur_rgb_h = make_pipeline(
+        let blur9_rgb_h = make_pipeline(
             device,
             &shader,
             &params_bgl,
             &[storage_entry(0, true), storage_entry(1, false)],
-            "blur_rgb_h",
+            "blur9_rgb_h",
         );
-        let blur_rgb_v = make_pipeline(
-            device,
-            &shader,
-            &params_bgl,
-            &[storage_entry(0, true), storage_entry(1, false)],
-            "blur_rgb_v",
-        );
-        let unsharp_mask = make_pipeline(
+        let blur9_v_and_unsharp = make_pipeline(
             device,
             &shader,
             &params_bgl,
@@ -294,7 +407,7 @@ impl GpuAncutiEngine {
                 storage_entry(1, true),
                 storage_entry(2, false),
             ],
-            "unsharp_mask",
+            "blur9_v_and_unsharp",
         );
         let lab_and_sum = make_pipeline(
             device,
@@ -331,12 +444,17 @@ impl GpuAncutiEngine {
             ],
             "combine_weight",
         );
-        let normalize_weights = make_pipeline(
+        let combine_weight_and_normalize = make_pipeline(
             device,
             &shader,
             &params_bgl,
-            &[storage_entry(0, false), storage_entry(1, true)],
-            "normalize_weights",
+            &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+            ],
+            "combine_weight_and_normalize",
         );
         let downsample_rgb_h = make_pipeline(
             device,
@@ -423,6 +541,34 @@ impl GpuAncutiEngine {
             "pyramid_reconstruct_and_pack",
         );
 
+        let ts_prof = if profile_enabled() && device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("ancuti-ts-queries"),
+                ty: wgpu::QueryType::Timestamp,
+                count: TS_SLOTS,
+            });
+            let bytes = u64::from(TS_SLOTS) * 8;
+            let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ancuti-ts-resolve"),
+                size: bytes,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ancuti-ts-staging"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Some(TimestampProfiler {
+                query_set,
+                resolve_buf,
+                staging_buf,
+            })
+        } else {
+            None
+        };
+
         Self {
             params_stride,
             params_buf,
@@ -437,13 +583,12 @@ impl GpuAncutiEngine {
             compensate_and_sum,
             wb_and_hist,
             stretch_and_input1,
-            blur_rgb_h,
-            blur_rgb_v,
-            unsharp_mask,
+            blur9_rgb_h,
+            blur9_v_and_unsharp,
             lab_and_sum,
             saliency_and_max,
             combine_weight,
-            normalize_weights,
+            combine_weight_and_normalize,
             downsample_rgb_h,
             downsample_rgb_v,
             downsample_scalar_h,
@@ -453,6 +598,8 @@ impl GpuAncutiEngine {
             pyramid_reconstruct,
             pyramid_reconstruct_and_pack,
             buffers: None,
+            ts_prof,
+            prof: AncutiProfileAccum::default(),
         }
     }
 
@@ -565,9 +712,10 @@ impl GpuAncutiEngine {
         out_pixels: &wgpu::Buffer,
         out_staging: &wgpu::Buffer,
         lut_buf: &wgpu::Buffer,
-        pixels: &mut [u16],
+        mut io: PixelIo<'_>,
         width: u32,
         height: u32,
+        resize: Option<(&mut GpuResizeEngine, CropRect, u32, u32)>,
         config: &ProcessingConfig,
         lut: Option<&Lut3D>,
         temporal: &mut AncutiTemporalState,
@@ -617,12 +765,27 @@ impl GpuAncutiEngine {
         let wg_x = width.div_ceil(16);
         let wg_y = height.div_ceil(16);
 
-        // Upload RGBA16 input pixels.
-        queue.write_buffer(in_pixels, 0, bytemuck::cast_slice(pixels));
+        let do_prof = profile_enabled();
+        let t_total = Instant::now();
+        let ts_writes = |begin: u32, end: u32| -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+            self.ts_prof.as_ref().map(|tp| wgpu::ComputePassTimestampWrites {
+                query_set: &tp.query_set,
+                beginning_of_pass_write_index: Some(begin),
+                end_of_pass_write_index: Some(end),
+            })
+        };
+
+        // Upload RGBA16 input pixels (unless already resident on GPU, e.g. from Gyroflow WgpuBuffer).
+        let t0 = Instant::now();
+        if let Some(src) = io.src() {
+            queue.write_buffer(in_pixels, 0, bytemuck::cast_slice(src));
+        }
+        let dt_upload = t0.elapsed().as_secs_f64() * 1000.0;
 
         // --------------------------------------------------------------------
         // Sync 1: Unpack + LUT + raw_means reduction
         // --------------------------------------------------------------------
+        let t0 = Instant::now();
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
         let bg_unpack = make_bg(
             device,
@@ -641,7 +804,7 @@ impl GpuAncutiEngine {
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ancuti-unpack-sum"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_writes(0, 1),
                 });
                 cp.set_pipeline(&self.unpack_lut_and_sum);
                 cp.set_bind_group(0, &self.params_bg, &[0]);
@@ -658,6 +821,7 @@ impl GpuAncutiEngine {
         }
         let mut raw_stats = [0.0f32; 4];
         Self::read_buffer(device, &self.stats_staging, &mut raw_stats)?;
+        let dt_sync1 = t0.elapsed().as_secs_f64() * 1000.0;
         let raw_means = temporal.smooth_raw_means(
             [raw_stats[0], raw_stats[1], raw_stats[2]],
             config.colour_norm.temporal_smoothing,
@@ -668,6 +832,7 @@ impl GpuAncutiEngine {
         // --------------------------------------------------------------------
         // Sync 2: Channel compensation + comp_means reduction
         // --------------------------------------------------------------------
+        let t0 = Instant::now();
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
         let bg_comp = make_bg(
             device,
@@ -681,7 +846,7 @@ impl GpuAncutiEngine {
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ancuti-comp-sum"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_writes(2, 3),
                 });
                 cp.set_pipeline(&self.compensate_and_sum);
                 cp.set_bind_group(0, &self.params_bg, &[0]);
@@ -698,6 +863,7 @@ impl GpuAncutiEngine {
         }
         let mut comp_stats = [0.0f32; 4];
         Self::read_buffer(device, &self.stats_staging, &mut comp_stats)?;
+        let dt_sync2 = t0.elapsed().as_secs_f64() * 1000.0;
         let wb_gains = temporal.smooth_wb_gains(
             [comp_stats[0], comp_stats[1], comp_stats[2]],
             config.colour_norm.max_gain,
@@ -708,6 +874,7 @@ impl GpuAncutiEngine {
         // --------------------------------------------------------------------
         // Sync 3: Gray-World WB + 1024-bin luminance histogram
         // --------------------------------------------------------------------
+        let t0 = Instant::now();
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
         let bg_wb = make_bg(
             device,
@@ -722,7 +889,7 @@ impl GpuAncutiEngine {
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ancuti-wb-hist"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_writes(4, 5),
                 });
                 cp.set_pipeline(&self.wb_and_hist);
                 cp.set_bind_group(0, &self.params_bg, &[0]);
@@ -742,12 +909,14 @@ impl GpuAncutiEngine {
         Self::read_buffer(device, &self.hist_staging, &mut hist)?;
         let (l_min, stretch_gain) =
             compute_luma_stretch_from_hist(&hist, width * height, config.colour_norm.max_gain);
+        let dt_sync3 = t0.elapsed().as_secs_f64() * 1000.0;
         base_params.l_min = l_min;
         base_params.stretch_gain = stretch_gain;
 
         // --------------------------------------------------------------------
         // Single CommandEncoder for Stages 3, 4, 5 + Output Pack (zero CPU syncs!)
         // --------------------------------------------------------------------
+        let t_encode345 = Instant::now();
         let stride = self.params_stride as usize;
         let mut param_bytes = vec![0u8; MAX_PARAM_SLOTS * stride];
         let mut next_slot = 0usize;
@@ -776,138 +945,136 @@ impl GpuAncutiEngine {
             &self.stretch_and_input1,
             &[&bufs.rgb_buf, &bufs.input1_buf],
         );
-        // Stage 3b: 2x Gaussian blur on rgb -> tmp_rgb_b, then unsharp mask -> input2
-        let bg_blur1_h = make_bg(device, &self.blur_rgb_h, &[&bufs.rgb_buf, &bufs.tmp_rgb_a]);
-        let bg_blur1_v = make_bg(
-            device,
-            &self.blur_rgb_v,
-            &[&bufs.tmp_rgb_a, &bufs.tmp_rgb_b],
-        );
-        let bg_blur2_h = make_bg(
-            device,
-            &self.blur_rgb_h,
-            &[&bufs.tmp_rgb_b, &bufs.tmp_rgb_a],
-        );
+        // Stage 3b: Single 9-tap separable Gaussian blur (exact equivalent of 2x 5-tap) fused into unsharp_mask -> input2
+        let bg_blur9_h = make_bg(device, &self.blur9_rgb_h, &[&bufs.rgb_buf, &bufs.tmp_rgb_a]);
         let bg_usm = make_bg(
             device,
-            &self.unsharp_mask,
-            &[&bufs.rgb_buf, &bufs.tmp_rgb_b, &bufs.input2_buf],
+            &self.blur9_v_and_unsharp,
+            &[&bufs.rgb_buf, &bufs.tmp_rgb_a, &bufs.input2_buf],
         );
 
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ancuti-stage3"),
-                timestamp_writes: None,
+                timestamp_writes: ts_writes(6, 7),
             });
             cp.set_pipeline(&self.stretch_and_input1);
             cp.set_bind_group(0, &self.params_bg, &[full_off]);
             cp.set_bind_group(1, &bg_stretch, &[]);
             cp.dispatch_workgroups(wg_x, wg_y, 1);
 
-            cp.set_pipeline(&self.blur_rgb_h);
+            cp.set_pipeline(&self.blur9_rgb_h);
             cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_blur1_h, &[]);
+            cp.set_bind_group(1, &bg_blur9_h, &[]);
             cp.dispatch_workgroups(wg_x, wg_y, 1);
 
-            cp.set_pipeline(&self.blur_rgb_v);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_blur1_v, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
-
-            cp.set_pipeline(&self.blur_rgb_h);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_blur2_h, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
-
-            cp.set_pipeline(&self.blur_rgb_v);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_blur1_v, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
-
-            cp.set_pipeline(&self.unsharp_mask);
+            cp.set_pipeline(&self.blur9_v_and_unsharp);
             cp.set_bind_group(0, &self.params_bg, &[full_off]);
             cp.set_bind_group(1, &bg_usm, &[]);
             cp.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        // Stage 4: Weight map for Input 1 -> w_buf_a, then Input 2 -> w_buf_b.
-        // We reuse tmp_rgb_a (blur H / lab), tmp_rgb_b (blur V), w_tmp (w_sal) for both.
-        // Note: w_tmp is only half-width, so use rgb_buf (no longer needed!) or w_buf_b?
-        // Wait: for Input 1, w_buf_b is unused so we can use w_buf_b as w_sal!
-        // For Input 2, w_buf_a holds raw_w1, and we can use rgb_buf (which is w*h*8 bytes,
-        // >= w*h*4 bytes) as w_sal! That needs ZERO extra VRAM!
-        let bg_lab = make_bg(
+        // Stage 4: Half-resolution saliency (reusing pyramid level-1 blurred g1/g2 when levels >= 2)
+        // + full-resolution Laplacian/saturation weight maps (Input 1 -> w_buf_a, Input 2 -> normalized w_buf_a).
+        let sw = width.div_ceil(2).max(1);
+        let sh = height.div_ceil(2).max(1);
+        let sw_wg_x = sw.div_ceil(16);
+        let sw_wg_y = sh.div_ceil(16);
+
+        let mut ds0_p = base_params;
+        ds0_p.width = width;
+        ds0_p.height = height;
+        ds0_p.dst_w = sw;
+        ds0_p.dst_h = sh;
+        let ds0_off = push_params(&ds0_p)?;
+
+        let mut sal_p = base_params;
+        sal_p.width = sw;
+        sal_p.height = sh;
+        sal_p.num_partials = sw_wg_x * sw_wg_y;
+        let sal_off = push_params(&sal_p)?;
+
+        let mut cw_p = base_params;
+        cw_p.width = width;
+        cw_p.height = height;
+        cw_p.dst_w = sw;
+        cw_p.dst_h = sh;
+        let cw_off = push_params(&cw_p)?;
+
+        let bg_sal = make_bg(
             device,
-            &self.lab_and_sum,
-            &[&bufs.tmp_rgb_b, &bufs.tmp_rgb_a, &bufs.partials_buf],
+            &self.saliency_and_max,
+            &[
+                &bufs.tmp_rgb_a,
+                &self.stats_buf,
+                &bufs.w_buf_b,
+                &self.max_sal_buf,
+            ],
         );
 
-        for (input_buf, sal_buf, raw_w_out) in [
-            (&bufs.input1_buf, &bufs.w_buf_b, &bufs.w_buf_a),
-            (&bufs.input2_buf, &bufs.rgb_buf, &bufs.w_buf_b),
-        ] {
-            let bg_bh = make_bg(device, &self.blur_rgb_h, &[input_buf, &bufs.tmp_rgb_a]);
-            let bg_sal = make_bg(
+        for (w_idx, input_buf) in [&bufs.input1_buf, &bufs.input2_buf].into_iter().enumerate() {
+            // Downsample 2x with 5-tap Gaussian blur into pyramid level-1 g1/g2 (or tmp_rgb_b if levels == 1).
+            let half_buf = if levels >= 2 {
+                if w_idx == 0 {
+                    &bufs.sub_levels[0].g1
+                } else {
+                    &bufs.sub_levels[0].g2
+                }
+            } else {
+                &bufs.tmp_rgb_b
+            };
+            let bg_ds_h = make_bg(device, &self.downsample_rgb_h, &[input_buf, &bufs.tmp_rgb_a]);
+            let bg_ds_v = make_bg(device, &self.downsample_rgb_v, &[&bufs.tmp_rgb_a, half_buf]);
+            let bg_lab = make_bg(
                 device,
-                &self.saliency_and_max,
-                &[&bufs.tmp_rgb_a, &self.stats_buf, sal_buf, &self.max_sal_buf],
+                &self.lab_and_sum,
+                &[half_buf, &bufs.tmp_rgb_a, &bufs.partials_buf],
             );
+            let cw_pipeline = if w_idx == 0 {
+                &self.combine_weight
+            } else {
+                &self.combine_weight_and_normalize
+            };
             let bg_cw = make_bg(
                 device,
-                &self.combine_weight,
-                &[input_buf, sal_buf, &self.max_sal_buf, raw_w_out],
+                cw_pipeline,
+                &[input_buf, &bufs.w_buf_b, &self.max_sal_buf, &bufs.w_buf_a],
             );
 
             enc.clear_buffer(&self.max_sal_buf, 0, None);
+            let ts_b = 8 + (w_idx as u32) * 2;
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ancuti-stage4-weight"),
-                timestamp_writes: None,
+                timestamp_writes: ts_writes(ts_b, ts_b + 1),
             });
-            cp.set_pipeline(&self.blur_rgb_h);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_bh, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
+            cp.set_pipeline(&self.downsample_rgb_h);
+            cp.set_bind_group(0, &self.params_bg, &[ds0_off]);
+            cp.set_bind_group(1, &bg_ds_h, &[]);
+            cp.dispatch_workgroups(sw_wg_x, wg_y, 1);
 
-            cp.set_pipeline(&self.blur_rgb_v);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_blur1_v, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
+            cp.set_pipeline(&self.downsample_rgb_v);
+            cp.set_bind_group(0, &self.params_bg, &[ds0_off]);
+            cp.set_bind_group(1, &bg_ds_v, &[]);
+            cp.dispatch_workgroups(sw_wg_x, sw_wg_y, 1);
 
             cp.set_pipeline(&self.lab_and_sum);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
+            cp.set_bind_group(0, &self.params_bg, &[sal_off]);
             cp.set_bind_group(1, &bg_lab, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
+            cp.dispatch_workgroups(sw_wg_x, sw_wg_y, 1);
 
             cp.set_pipeline(&self.reduce_partials);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
+            cp.set_bind_group(0, &self.params_bg, &[sal_off]);
             cp.set_bind_group(1, &bg_reduce, &[]);
             cp.dispatch_workgroups(1, 1, 1);
 
             cp.set_pipeline(&self.saliency_and_max);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
+            cp.set_bind_group(0, &self.params_bg, &[sal_off]);
             cp.set_bind_group(1, &bg_sal, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
+            cp.dispatch_workgroups(sw_wg_x, sw_wg_y, 1);
 
-            cp.set_pipeline(&self.combine_weight);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
+            cp.set_pipeline(cw_pipeline);
+            cp.set_bind_group(0, &self.params_bg, &[cw_off]);
             cp.set_bind_group(1, &bg_cw, &[]);
-            cp.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-
-        // Normalize weights in-place on w_buf_a -> w1 (level 0 gw1).
-        let bg_norm = make_bg(
-            device,
-            &self.normalize_weights,
-            &[&bufs.w_buf_a, &bufs.w_buf_b],
-        );
-        {
-            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ancuti-stage4-norm"),
-                timestamp_writes: None,
-            });
-            cp.set_pipeline(&self.normalize_weights);
-            cp.set_bind_group(0, &self.params_bg, &[full_off]);
-            cp.set_bind_group(1, &bg_norm, &[]);
             cp.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
@@ -966,33 +1133,41 @@ impl GpuAncutiEngine {
                 let bg_w_v =
                     make_bg(device, &self.downsample_scalar_v, &[&bufs.w_tmp, &dst.gw1]);
 
+                let ds_ts = if idx == 0 {
+                    ts_writes(14, 15)
+                } else {
+                    None
+                };
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ancuti-downsample"),
-                    timestamp_writes: None,
+                    timestamp_writes: ds_ts,
                 });
                 let h_wg_x = dst.w.div_ceil(16);
                 let h_wg_y = src_h.div_ceil(16);
                 let v_wg_y = dst.h.div_ceil(16);
 
-                cp.set_pipeline(&self.downsample_rgb_h);
-                cp.set_bind_group(0, &self.params_bg, &[ds_off]);
-                cp.set_bind_group(1, &bg_g1_h, &[]);
-                cp.dispatch_workgroups(h_wg_x, h_wg_y, 1);
+                if idx > 0 {
+                    // Level 1 (idx == 0) g1/g2 were already downsampled in Stage 4!
+                    cp.set_pipeline(&self.downsample_rgb_h);
+                    cp.set_bind_group(0, &self.params_bg, &[ds_off]);
+                    cp.set_bind_group(1, &bg_g1_h, &[]);
+                    cp.dispatch_workgroups(h_wg_x, h_wg_y, 1);
 
-                cp.set_pipeline(&self.downsample_rgb_v);
-                cp.set_bind_group(0, &self.params_bg, &[ds_off]);
-                cp.set_bind_group(1, &bg_g1_v, &[]);
-                cp.dispatch_workgroups(h_wg_x, v_wg_y, 1);
+                    cp.set_pipeline(&self.downsample_rgb_v);
+                    cp.set_bind_group(0, &self.params_bg, &[ds_off]);
+                    cp.set_bind_group(1, &bg_g1_v, &[]);
+                    cp.dispatch_workgroups(h_wg_x, v_wg_y, 1);
 
-                cp.set_pipeline(&self.downsample_rgb_h);
-                cp.set_bind_group(0, &self.params_bg, &[ds_off]);
-                cp.set_bind_group(1, &bg_g2_h, &[]);
-                cp.dispatch_workgroups(h_wg_x, h_wg_y, 1);
+                    cp.set_pipeline(&self.downsample_rgb_h);
+                    cp.set_bind_group(0, &self.params_bg, &[ds_off]);
+                    cp.set_bind_group(1, &bg_g2_h, &[]);
+                    cp.dispatch_workgroups(h_wg_x, h_wg_y, 1);
 
-                cp.set_pipeline(&self.downsample_rgb_v);
-                cp.set_bind_group(0, &self.params_bg, &[ds_off]);
-                cp.set_bind_group(1, &bg_g2_v, &[]);
-                cp.dispatch_workgroups(h_wg_x, v_wg_y, 1);
+                    cp.set_pipeline(&self.downsample_rgb_v);
+                    cp.set_bind_group(0, &self.params_bg, &[ds_off]);
+                    cp.set_bind_group(1, &bg_g2_v, &[]);
+                    cp.dispatch_workgroups(h_wg_x, v_wg_y, 1);
+                }
 
                 cp.set_pipeline(&self.downsample_scalar_h);
                 cp.set_bind_group(0, &self.params_bg, &[ds_off]);
@@ -1019,7 +1194,7 @@ impl GpuAncutiEngine {
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ancuti-base-blend"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_writes(16, 17),
                 });
                 cp.set_pipeline(&self.pyramid_base_blend);
                 cp.set_bind_group(0, &self.params_bg, &[base_off]);
@@ -1073,7 +1248,7 @@ impl GpuAncutiEngine {
                     );
                     let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("ancuti-reconstruct-pack"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts_writes(18, 19),
                     });
                     cp.set_pipeline(&self.pyramid_reconstruct_and_pack);
                     cp.set_bind_group(0, &self.params_bg, &[rec_off]);
@@ -1098,18 +1273,64 @@ impl GpuAncutiEngine {
             }
         }
 
-        // Write all parameter slots in one upload, then submit the entire Stage 3+4+5 command buffer.
+        // Write all parameter slots in one upload, optionally fuse GPU crop+resize, then submit.
+        let dt_encode345 = t_encode345.elapsed().as_secs_f64() * 1000.0;
+        let t_submit = Instant::now();
         queue.write_buffer(&self.params_buf, 0, &param_bytes[..next_slot * stride]);
-        enc.copy_buffer_to_buffer(
-            out_pixels,
-            0,
-            out_staging,
-            0,
-            (width as u64) * (height as u64) * 8,
-        );
+        let had_resize = resize.is_some();
+        let staging_to_read = if let Some((resizer, crop, dst_w, dst_h)) = resize {
+            resizer.encode_crop_and_resize(
+                device, queue, &mut enc, out_pixels, width, height, crop, dst_w, dst_h,
+            )
+        } else {
+            enc.copy_buffer_to_buffer(
+                out_pixels,
+                0,
+                out_staging,
+                0,
+                (width as u64) * (height as u64) * 8,
+            );
+            out_staging
+        };
+        if let Some(tp) = &self.ts_prof {
+            enc.resolve_query_set(&tp.query_set, 0..TS_SLOTS, &tp.resolve_buf, 0);
+            enc.copy_buffer_to_buffer(&tp.resolve_buf, 0, &tp.staging_buf, 0, u64::from(TS_SLOTS) * 8);
+        }
         queue.submit(Some(enc.finish()));
+        Self::read_buffer(device, staging_to_read, io.dst_mut())?;
+        let dt_submit = t_submit.elapsed().as_secs_f64() * 1000.0;
 
-        Self::read_buffer(device, out_staging, pixels)?;
+        if do_prof {
+            self.prof.frames += 1;
+            self.prof.wall_upload_ms += dt_upload;
+            self.prof.wall_sync1_ms += dt_sync1;
+            self.prof.wall_sync2_ms += dt_sync2;
+            self.prof.wall_sync3_ms += dt_sync3;
+            self.prof.wall_stage345_encode_ms += dt_encode345;
+            self.prof.wall_stage345_submit_readback_ms += dt_submit;
+            self.prof.wall_total_ms += t_total.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(tp) = &self.ts_prof {
+                let mut ts = [0u64; TS_SLOTS as usize];
+                if Self::read_buffer(device, &tp.staging_buf, &mut ts).is_ok() {
+                    let period_ms = f64::from(queue.get_timestamp_period()) * 1e-6;
+                    let delta = |a: usize, b: usize| -> f64 {
+                        ts[b].saturating_sub(ts[a]) as f64 * period_ms
+                    };
+                    self.prof.gpu_pass1_unpack_lut_ms += delta(0, 1);
+                    self.prof.gpu_pass2_compensate_ms += delta(2, 3);
+                    self.prof.gpu_pass3_wb_hist_ms += delta(4, 5);
+                    self.prof.gpu_stage3_ms += delta(6, 7);
+                    self.prof.gpu_stage4_w1_ms += delta(8, 9);
+                    self.prof.gpu_stage4_w2_ms += delta(10, 11);
+                    self.prof.gpu_stage4_norm_ms += delta(12, 13);
+                    self.prof.gpu_stage5_ds_ms += delta(14, 15);
+                    self.prof.gpu_stage5_base_ms += delta(16, 17);
+                    self.prof.gpu_stage5_rec_ms += delta(18, 19);
+                    let _ = had_resize;
+                }
+            }
+        }
         Ok((wb_gains, FixedColourNorm::default()))
     }
 }

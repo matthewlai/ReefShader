@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+use fast_image_resize as fir;
 
 use crate::config::{AspectRatio, CropConfig};
 use crate::error::{ReefShaderError, Result};
@@ -103,8 +103,10 @@ pub fn compute_crop_rect(
     })
 }
 
-/// Crops `src` (`src_w × src_h` tightly-packed `RGBA16`) to `crop` and bilinearly resamples
-/// into `dst` (`dst_w × dst_h` tightly-packed `RGBA16`), preserving full 16-bit precision.
+/// Crops `src` (`src_w × src_h` tightly-packed `RGBA16`) to `crop` and resamples into `dst`
+/// (`dst_w × dst_h` tightly-packed `RGBA16`) using antialiased Catmull-Rom convolution
+/// (`fast_image_resize`, NEON + rayon), with a zero-resampling `memcpy` fast path for
+/// integer-aligned pure crops.
 pub fn crop_and_resize_rgba16(
     src: &[u16],
     src_w: u32,
@@ -149,52 +151,51 @@ pub fn crop_and_resize_rgba16(
         return Ok(());
     }
 
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let max_fx = (sw - 1) as f64;
-    let max_fy = (sh - 1) as f64;
-
-    // Precompute X sampling coordinates and weights once for all rows.
-    let x_samples: Vec<(usize, usize, f32)> = (0..dw)
-        .map(|x| {
-            let u = (x as f64 + 0.5) / dw as f64;
-            let su = crop.x0 + u * crop.width;
-            let fx = (su * sw as f64 - 0.5).clamp(0.0, max_fx);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = (fx - x0 as f64) as f32;
-            (x0 * 4, x1 * 4, wx)
-        })
-        .collect();
-
-    dst.par_chunks_exact_mut(dw * 4)
-        .enumerate()
-        .for_each(|(y, dst_row)| {
-            let v = (y as f64 + 0.5) / dh as f64;
-            let sv = crop.y0 + v * crop.height;
-            let fy = (sv * sh as f64 - 0.5).clamp(0.0, max_fy);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(sh - 1);
-            let wy = (fy - y0 as f64) as f32;
-
-            let row0 = &src[y0 * sw * 4..(y0 + 1) * sw * 4];
-            let row1 = &src[y1 * sw * 4..(y1 + 1) * sw * 4];
-
-            for (x, &(x0_off, x1_off, wx)) in x_samples.iter().enumerate() {
-                let d_off = x * 4;
-                for c in 0..4 {
-                    let s00 = row0[x0_off + c] as f32;
-                    let s10 = row0[x1_off + c] as f32;
-                    let s01 = row1[x0_off + c] as f32;
-                    let s11 = row1[x1_off + c] as f32;
-                    let top = s00 + (s10 - s00) * wx;
-                    let bot = s01 + (s11 - s01) * wx;
-                    dst_row[d_off + c] = (top + (bot - top) * wy).round().clamp(0.0, 65535.0) as u16;
-                }
+    // Pure integer-aligned crop fast path (no resampling needed, e.g. 4:3 -> 16:9 at zoom 1.0).
+    let fx0 = crop.x0 * f64::from(src_w);
+    let fy0 = crop.y0 * f64::from(src_h);
+    let fcrop_w = crop.width * f64::from(src_w);
+    let fcrop_h = crop.height * f64::from(src_h);
+    if (fcrop_w - f64::from(dst_w)).abs() < 1e-3
+        && (fcrop_h - f64::from(dst_h)).abs() < 1e-3
+        && (fx0 - fx0.round()).abs() < 1e-3
+        && (fy0 - fy0.round()).abs() < 1e-3
+    {
+        let x0 = fx0.round().clamp(0.0, f64::from(src_w - dst_w)) as usize;
+        let y0 = fy0.round().clamp(0.0, f64::from(src_h - dst_h)) as usize;
+        let row_u16s = (dst_w as usize) * 4;
+        if x0 == 0 && dst_w == src_w {
+            let start = y0 * row_u16s;
+            dst.copy_from_slice(&src[start..start + (dst_h as usize) * row_u16s]);
+        } else {
+            let src_stride = (src_w as usize) * 4;
+            let x_off = x0 * 4;
+            for y in 0..dst_h as usize {
+                let s = (y0 + y) * src_stride + x_off;
+                let d = y * row_u16s;
+                dst[d..d + row_u16s].copy_from_slice(&src[s..s + row_u16s]);
             }
-        });
+        }
+        return Ok(());
+    }
+
+    let src_bytes = bytemuck::cast_slice::<u16, u8>(src);
+    let dst_bytes = bytemuck::cast_slice_mut::<u16, u8>(dst);
+
+    let src_img = fir::images::ImageRef::new(src_w, src_h, src_bytes, fir::PixelType::U16x4)
+        .map_err(|e| ReefShaderError::Message(format!("Invalid crop source image: {e}")))?;
+    let mut dst_img =
+        fir::images::Image::from_slice_u8(dst_w, dst_h, dst_bytes, fir::PixelType::U16x4)
+            .map_err(|e| ReefShaderError::Message(format!("Invalid crop destination image: {e}")))?;
+
+    let opts = fir::ResizeOptions::new()
+        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
+        .crop(fx0, fy0, fcrop_w, fcrop_h);
+
+    let mut resizer = fir::Resizer::new();
+    resizer
+        .resize(&src_img, &mut dst_img, &opts)
+        .map_err(|e| ReefShaderError::Message(format!("Image crop/resize failed: {e}")))?;
 
     Ok(())
 }
