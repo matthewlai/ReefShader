@@ -80,6 +80,7 @@ pub struct ReefShaderApp {
 
     subsurface_email: String,
     subsurface_password: String,
+    subsurface_has_saved_password: bool,
     subsurface_syncing: bool,
     subsurface_status: Option<String>,
     subsurface_error: Option<String>,
@@ -115,7 +116,9 @@ impl ReefShaderApp {
         let fonts = available_overlay_fonts();
 
         let subsurface_email = persisted.subsurface_email;
-        let mut subsurface_password = String::new();
+        let subsurface_has_saved_password =
+            persisted.subsurface_has_saved_password && !subsurface_email.trim().is_empty();
+        let subsurface_password = String::new();
         let mut subsurface_status = None;
         let mut subsurface_error = None;
         let mut global_export = persisted.global_export;
@@ -123,12 +126,6 @@ impl ReefShaderApp {
         global_export.dive_overlay.dive_log_dir = None;
 
         if !subsurface_email.trim().is_empty() {
-            match load_subsurface_password(&subsurface_email) {
-                Ok(Some(pw)) => subsurface_password = pw,
-                Ok(None) => {}
-                Err(err) => subsurface_error = Some(err),
-            }
-
             match reefshader_dive::existing_cloud_cache_dir(&subsurface_email) {
                 Ok(Some(cache_dir)) => match reefshader_dive::DiveLog::load_dir(&cache_dir) {
                     Ok(log) => {
@@ -191,6 +188,7 @@ impl ReefShaderApp {
             last_dive_match_key: None,
             subsurface_email,
             subsurface_password,
+            subsurface_has_saved_password,
             subsurface_syncing: false,
             subsurface_status,
             subsurface_error,
@@ -799,6 +797,7 @@ impl eframe::App for ReefShaderApp {
             global_export: self.global_export.clone(),
             clip_looks,
             subsurface_email: self.subsurface_email.clone(),
+            subsurface_has_saved_password: self.subsurface_has_saved_password,
             preview_mode: self.preview_mode,
             split_position: self.split_position,
         };
@@ -882,6 +881,7 @@ impl eframe::App for ReefShaderApp {
             .active_index
             .and_then(|idx| self.files.get_mut(idx))
             .map(|f| &mut f.look);
+        let prev_subsurface_email = self.subsurface_email.clone();
         let config_actions = egui::Panel::right("config_panel")
             .resizable(true)
             .default_size(330.0)
@@ -894,6 +894,7 @@ impl eframe::App for ReefShaderApp {
                     SubsurfaceCloudState {
                         email: &mut self.subsurface_email,
                         password: &mut self.subsurface_password,
+                        has_saved_password: self.subsurface_has_saved_password,
                         syncing: self.subsurface_syncing,
                         status: self.subsurface_status.as_deref(),
                         error: self.subsurface_error.as_deref(),
@@ -908,6 +909,9 @@ impl eframe::App for ReefShaderApp {
                 )
             })
             .inner;
+        if self.subsurface_email != prev_subsurface_email {
+            self.subsurface_has_saved_password = false;
+        }
 
         // Center Panel: Preview Viewport + Transport + Export Bar
         let batch_view = self.batch.as_ref().map(|b| BatchProgressView {
@@ -1012,18 +1016,50 @@ impl eframe::App for ReefShaderApp {
         }
         if config_actions.load_dives && !self.subsurface_syncing && !is_exporting {
             self.subsurface_error = None;
-            if let Err(err) =
-                save_subsurface_password(&self.subsurface_email, &self.subsurface_password)
-            {
-                log::warn!("{err}");
-                self.error_message = Some(err);
+            let resolved_password = if !self.subsurface_password.is_empty() {
+                match save_subsurface_password(&self.subsurface_email, &self.subsurface_password) {
+                    Ok(()) => {
+                        self.subsurface_has_saved_password = true;
+                    }
+                    Err(err) => {
+                        log::warn!("{err}");
+                        self.error_message = Some(err);
+                    }
+                }
+                Some(self.subsurface_password.clone())
+            } else if self.subsurface_has_saved_password {
+                match load_subsurface_password(&self.subsurface_email) {
+                    Ok(Some(pw)) => {
+                        self.subsurface_password = pw.clone();
+                        Some(pw)
+                    }
+                    Ok(None) => {
+                        self.subsurface_has_saved_password = false;
+                        self.subsurface_error = Some(
+                            "No saved password found in OS keychain; please enter your password."
+                                .to_string(),
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        self.subsurface_error = Some(err);
+                        None
+                    }
+                }
+            } else {
+                self.subsurface_error =
+                    Some("Please enter your Subsurface Cloud password.".to_string());
+                None
+            };
+
+            if let Some(password) = resolved_password {
+                self.subsurface_syncing = true;
+                self.subsurface_status = Some("Syncing Subsurface Cloud…".to_string());
+                self.worker.send(WorkerCommand::SyncSubsurfaceCloud {
+                    email: self.subsurface_email.clone(),
+                    password,
+                });
             }
-            self.subsurface_syncing = true;
-            self.subsurface_status = Some("Syncing Subsurface Cloud…".to_string());
-            self.worker.send(WorkerCommand::SyncSubsurfaceCloud {
-                email: self.subsurface_email.clone(),
-                password: self.subsurface_password.clone(),
-            });
         }
         if config_actions.apply_look_to_checked {
             if let Some(src_look) = self

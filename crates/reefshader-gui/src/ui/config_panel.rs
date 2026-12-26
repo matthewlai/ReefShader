@@ -21,6 +21,7 @@ pub struct ConfigPanelActions {
 pub struct SubsurfaceCloudState<'a> {
     pub email: &'a mut String,
     pub password: &'a mut String,
+    pub has_saved_password: bool,
     pub syncing: bool,
     pub status: Option<&'a str>,
     pub error: Option<&'a str>,
@@ -894,11 +895,18 @@ pub fn show_config_panel(
                                     ui.end_row();
 
                                     ui.label("Password");
+                                    let pw_hint = if subsurface_cloud.has_saved_password
+                                        && subsurface_cloud.password.is_empty()
+                                    {
+                                        "Saved in keychain (leave blank to use)"
+                                    } else {
+                                        "Subsurface Cloud password"
+                                    };
                                     ui.add(
                                         egui::TextEdit::singleline(subsurface_cloud.password)
                                             .password(true)
                                             .desired_width(f32::INFINITY)
-                                            .hint_text("Subsurface Cloud password"),
+                                            .hint_text(pw_hint),
                                     );
                                     ui.end_row();
                                 });
@@ -908,7 +916,8 @@ pub fn show_config_panel(
                         ui.horizontal(|ui| {
                             let can_sync = !subsurface_cloud.syncing
                                 && !subsurface_cloud.email.trim().is_empty()
-                                && !subsurface_cloud.password.is_empty();
+                                && (!subsurface_cloud.password.is_empty()
+                                    || subsurface_cloud.has_saved_password);
                             let btn_label = if subsurface_cloud.syncing {
                                 "Syncing…"
                             } else {

@@ -163,6 +163,8 @@ pub struct PersistedState {
     pub clip_looks: HashMap<PathBuf, ClipLook>,
     #[serde(default)]
     pub subsurface_email: String,
+    #[serde(default)]
+    pub subsurface_has_saved_password: bool,
     pub preview_mode: PreviewMode,
     pub split_position: f32,
 }
@@ -175,6 +177,7 @@ impl Default for PersistedState {
             global_export: GlobalExportConfig::default(),
             clip_looks: HashMap::new(),
             subsurface_email: String::new(),
+            subsurface_has_saved_password: false,
             preview_mode: PreviewMode::Processed,
             split_position: 0.5,
         }
