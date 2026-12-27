@@ -370,10 +370,12 @@ mod tests {
             None,
         );
 
-        let url = format!("file://{}", remote_dir.display());
+        let url = remote_dir
+            .to_str()
+            .expect("temp remote path should be valid UTF-8");
 
         // First sync: clones into cache_dir
-        let res1 = sync_git_repo(&url, email, "secret", &cache_dir).unwrap();
+        let res1 = sync_git_repo(url, email, "secret", &cache_dir).unwrap();
         assert_eq!(res1.repo_dir, cache_dir);
         assert_eq!(res1.branch, email);
         assert_eq!(res1.dive_count, 1);
@@ -395,7 +397,7 @@ mod tests {
         );
 
         // Second sync: fetches & updates existing cache_dir
-        let res2 = sync_git_repo(&url, email, "secret", &cache_dir).unwrap();
+        let res2 = sync_git_repo(url, email, "secret", &cache_dir).unwrap();
         assert_eq!(res2.dive_count, 2);
         assert_eq!(res2.branch, email);
 
