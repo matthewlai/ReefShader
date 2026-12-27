@@ -124,7 +124,6 @@ struct CachedStabilizer {
     config: GyroflowConfig,
     src_size: (u32, u32),
     out_size: (u32, u32),
-    force_cpu: bool,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -419,14 +418,12 @@ impl PreviewSession {
 
         let lens_profile_name = if config.gyroflow.enabled {
             let needs_rebuild = match &self.stabilizer {
-                Some(cached) => {
-                    cached.force_cpu != config.force_cpu || cached.src_size != (src_w, src_h)
-                }
+                Some(cached) => cached.src_size != (src_w, src_h),
                 None => true,
             };
 
             if needs_rebuild {
-                let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
+                let stab = Stabilizer::new(&config.gyroflow)?;
                 stab.prepare(
                     &self.path,
                     self.metadata.duration_ms,
@@ -441,7 +438,6 @@ impl PreviewSession {
                     config: config.gyroflow.clone(),
                     src_size: (src_w, src_h),
                     out_size: (out_w, out_h),
-                    force_cpu: config.force_cpu,
                 });
             } else if let Some(cached) = self.stabilizer.as_mut() {
                 if cached.config != config.gyroflow || cached.out_size != (out_w, out_h) {
@@ -460,47 +456,26 @@ impl PreviewSession {
             self.stab_src_scratch.copy_from_slice(&raw.rgba16);
             pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
 
-            let use_gpu_handoff = !config.force_cpu
-                && pipeline.backend() == crate::colour::ColourBackend::Wgpu;
-
-            if use_gpu_handoff {
-                let (device, queue, in_tex) = pipeline
-                    .gpu_input_target(out_w, out_h)
-                    .expect("Wgpu colour pipeline must provide GPU input target");
-                cached_stab.stabilizer.stabilize_rgba16_to_wgpu_texture(
-                    timestamp_us,
-                    frame_index,
-                    &mut self.stab_src_scratch,
-                    (src_w, src_h),
-                    in_tex,
-                    (out_w, out_h),
-                    device,
-                    queue,
-                )?;
-                pipeline.process_gpu_input_and_crop_rgba16(
-                    out_w,
-                    out_h,
-                    CropRect::FULL,
-                    &mut self.out_rgba_buf,
-                    out_w,
-                    out_h,
-                    config,
-                )?;
-            } else {
-                self.out_rgba_buf
-                    .resize((out_w as usize) * (out_h as usize) * 4, 0);
-
-                cached_stab.stabilizer.stabilize_rgba16(
-                    timestamp_us,
-                    frame_index,
-                    &mut self.stab_src_scratch,
-                    (src_w, src_h),
-                    &mut self.out_rgba_buf,
-                    (out_w, out_h),
-                )?;
-
-                pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, config)?;
-            }
+            let (device, queue, in_tex) = pipeline.gpu_input_target(out_w, out_h);
+            cached_stab.stabilizer.stabilize_rgba16_to_wgpu_texture(
+                timestamp_us,
+                frame_index,
+                &mut self.stab_src_scratch,
+                (src_w, src_h),
+                in_tex,
+                (out_w, out_h),
+                device,
+                queue,
+            )?;
+            pipeline.process_gpu_input_and_crop_rgba16(
+                out_w,
+                out_h,
+                CropRect::FULL,
+                &mut self.out_rgba_buf,
+                out_w,
+                out_h,
+                config,
+            )?;
 
             crop_and_resize_rgba16(
                 &raw.rgba16,
@@ -748,7 +723,7 @@ pub fn export_snapshot_jpeg(
         }
 
         if config.gyroflow.enabled {
-            let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
+            let stab = Stabilizer::new(&config.gyroflow)?;
             stab.prepare(
                 input,
                 meta.duration_ms,
@@ -758,17 +733,18 @@ pub fn export_snapshot_jpeg(
                 (src_w as usize, src_h as usize),
                 &config.gyroflow,
             )?;
-            let mut full_rgba_buf = vec![0u16; src_rgba_buf.len()];
-            stab.stabilize_rgba16(
+            let (device, queue, in_tex) = pipeline.gpu_input_target(src_w, src_h);
+            stab.stabilize_rgba16_to_wgpu_texture(
                 frame_ts_us,
                 frame_index,
                 &mut src_rgba_buf,
                 (src_w, src_h),
-                &mut full_rgba_buf,
+                in_tex,
                 (src_w, src_h),
+                device,
+                queue,
             )?;
-            pipeline.process_and_crop_rgba16(
-                &full_rgba_buf,
+            pipeline.process_gpu_input_and_crop_rgba16(
                 src_w,
                 src_h,
                 crop_rect,
@@ -852,10 +828,9 @@ mod tests {
         assert_eq!(session.metadata().height, 480);
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = true;
 
-        let mut pipeline = ColourPipeline::new(true).unwrap();
+        let mut pipeline = ColourPipeline::new().unwrap();
 
         let frame0 = session
             .render_current_frame(&cfg, &mut pipeline, (320, 240), false)

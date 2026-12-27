@@ -16,7 +16,6 @@ pub struct ProcessingConfig {
     pub encode: EncodeConfig,
     #[serde(default)]
     pub dive_overlay: DiveOverlayConfig,
-    pub force_cpu: bool,
 }
 
 impl Default for ProcessingConfig {
@@ -31,7 +30,6 @@ impl Default for ProcessingConfig {
             output: OutputConfig::default(),
             encode: EncodeConfig::default(),
             dive_overlay: DiveOverlayConfig::default(),
-            force_cpu: false,
         }
     }
 }

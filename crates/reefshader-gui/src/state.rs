@@ -76,7 +76,6 @@ pub struct GlobalExportConfig {
     pub encode: EncodeConfig,
     #[serde(default)]
     pub dive_overlay: DiveOverlayConfig,
-    pub force_cpu: bool,
 }
 
 impl Default for GlobalExportConfig {
@@ -86,7 +85,6 @@ impl Default for GlobalExportConfig {
             output: OutputConfig::default(),
             encode: EncodeConfig::default(),
             dive_overlay: DiveOverlayConfig::default(),
-            force_cpu: false,
         }
     }
 }
@@ -102,7 +100,6 @@ pub fn build_processing_config(look: &ClipLook, global: &GlobalExportConfig) -> 
         output: global.output.clone(),
         encode: global.encode.clone(),
         dive_overlay: global.dive_overlay.clone(),
-        force_cpu: global.force_cpu,
     }
 }
 

@@ -724,7 +724,6 @@ pub fn transcode_video_with_progress(
     config.crop.validate()?;
 
     let mut src_rgba_buf: Vec<u16> = Vec::new();
-    let mut full_rgba_buf: Vec<u16> = Vec::new();
     let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     let mut raw_sbs_buf: Vec<u16> = Vec::new();
 
@@ -798,12 +797,8 @@ pub fn transcode_video_with_progress(
                 &config.crop,
             )?;
 
-            let can_use_gpu_yuv = !config.force_cpu
-                && !config.output.side_by_side
-                && pipeline.backend() == ColourBackend::Wgpu;
-
             let mut handled_on_gpu = false;
-            if can_use_gpu_yuv {
+            if !config.output.side_by_side {
                 if let Some(stab) = stabilizer {
                     let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
                     let base = *first_pts_us.get_or_insert(us);
@@ -895,68 +890,33 @@ pub fn transcode_video_with_progress(
                     }
                     let frame_ts_us = us - base;
 
-                    let use_gpu_handoff =
-                        !config.force_cpu && pipeline.backend() == ColourBackend::Wgpu;
-
-                    if use_gpu_handoff {
-                        let t_stab = Instant::now();
-                        let (device, queue, in_tex) = pipeline
-                            .gpu_input_target(src_w, src_h)
-                            .expect("Wgpu colour pipeline must provide GPU input target");
-                        stab.stabilize_rgba16_to_wgpu_texture(
-                            frame_ts_us,
-                            frames_processed,
-                            &mut src_rgba_buf,
-                            (src_w, src_h),
-                            in_tex,
-                            (src_w, src_h),
-                            device,
-                            queue,
-                        )?;
-                        if do_prof {
-                            prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        let t_col = Instant::now();
-                        pipeline.process_gpu_input_and_crop_rgba16(
-                            src_w,
-                            src_h,
-                            crop_rect,
-                            &mut out_rgba_buf,
-                            out_w,
-                            out_h,
-                            config,
-                        )?;
-                        if do_prof {
-                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
-                        }
-                    } else {
-                        let t_stab = Instant::now();
-                        full_rgba_buf.resize(src_rgba_buf.len(), 0);
-                        stab.stabilize_rgba16(
-                            frame_ts_us,
-                            frames_processed,
-                            &mut src_rgba_buf,
-                            (src_w, src_h),
-                            &mut full_rgba_buf,
-                            (src_w, src_h),
-                        )?;
-                        if do_prof {
-                            prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        let t_col = Instant::now();
-                        pipeline.process_and_crop_rgba16(
-                            &full_rgba_buf,
-                            src_w,
-                            src_h,
-                            crop_rect,
-                            &mut out_rgba_buf,
-                            out_w,
-                            out_h,
-                            config,
-                        )?;
-                        if do_prof {
-                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
-                        }
+                    let t_stab = Instant::now();
+                    let (device, queue, in_tex) = pipeline.gpu_input_target(src_w, src_h);
+                    stab.stabilize_rgba16_to_wgpu_texture(
+                        frame_ts_us,
+                        frames_processed,
+                        &mut src_rgba_buf,
+                        (src_w, src_h),
+                        in_tex,
+                        (src_w, src_h),
+                        device,
+                        queue,
+                    )?;
+                    if do_prof {
+                        prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let t_col = Instant::now();
+                    pipeline.process_gpu_input_and_crop_rgba16(
+                        src_w,
+                        src_h,
+                        crop_rect,
+                        &mut out_rgba_buf,
+                        out_w,
+                        out_h,
+                        config,
+                    )?;
+                    if do_prof {
+                        prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
                     }
                 } else {
                     let t_col = Instant::now();
@@ -1229,7 +1189,6 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = true;
         cfg.encode.codec = Some("libx264".to_string());
 
@@ -1257,7 +1216,6 @@ mod tests {
 
         // Produce a valid MP4 without IMU/data tracks.
         let mut strip_cfg = ProcessingConfig::default();
-        strip_cfg.force_cpu = true;
         strip_cfg.gyroflow.enabled = false;
         strip_cfg.scaling.enabled = true;
         strip_cfg.scaling.width = Some(160);
@@ -1265,7 +1223,6 @@ mod tests {
         process_video(&src, &no_imu, &strip_cfg).unwrap();
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = true;
 
         let err = process_video(&no_imu, &output, &cfg)
@@ -1336,7 +1293,6 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = false;
         cfg.output.aspect_ratio = AspectRatio::Ratio16x9;
         cfg.crop.zoom = 1.5;
@@ -1436,7 +1392,6 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = false;
         cfg.encode.codec = Some("libx264".to_string());
 
@@ -1666,7 +1621,6 @@ mod tests {
         let out_50 = std::env::temp_dir().join("reefshader_test_cfr_50fps.mp4");
         let _ = std::fs::remove_file(&out_50);
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gyroflow.enabled = false;
         cfg.scaling.enabled = true;
         cfg.scaling.width = Some(160);
@@ -1688,7 +1642,6 @@ mod tests {
         generate_synthetic_cfr_mp4(&in_5994, 160, 120, fps_5994, 30);
 
         let mut cfg_5994 = ProcessingConfig::default();
-        cfg_5994.force_cpu = true;
         cfg_5994.gyroflow.enabled = false;
         let summary_5994 = process_video(&in_5994, &out_5994, &cfg_5994).unwrap();
         assert_strictly_cfr_mp4(&out_5994, fps_5994, summary_5994.frames_processed);

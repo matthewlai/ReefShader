@@ -22,23 +22,18 @@ pub struct Stabilizer {
 }
 
 impl Stabilizer {
-    pub fn new(config: &GyroflowConfig, force_cpu: bool) -> Result<Self> {
-        if !force_cpu {
-            GYROFLOW_GPU_INIT.call_once(|| {
-                if let Some((api, device)) = gyroflow_core::gpu::initialize_contexts() {
-                    log::info!("Initialized Gyroflow GPU backend: {api} ({device})");
-                } else {
-                    log::warn!(
-                        "No standalone Gyroflow hardware GPU adapter found; WgpuTexture calls will use ReefShader's wgpu device"
-                    );
-                }
-            });
-        }
+    pub fn new(config: &GyroflowConfig) -> Result<Self> {
+        GYROFLOW_GPU_INIT.call_once(|| {
+            if let Some((api, device)) = gyroflow_core::gpu::initialize_contexts() {
+                log::info!("Initialized Gyroflow GPU backend: {api} ({device})");
+            } else {
+                log::warn!(
+                    "No standalone Gyroflow hardware GPU adapter found; WgpuTexture calls will use ReefShader's wgpu device"
+                );
+            }
+        });
 
         let manager = StabilizationManager::default();
-        if force_cpu {
-            manager.set_device(-1);
-        }
 
         Self::apply_config(&manager, config)?;
         Ok(Self {
@@ -473,7 +468,7 @@ mod tests {
         let meta = probe_video(&path).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true).unwrap();
+        let stab = Stabilizer::new(&cfg).unwrap();
         stab.prepare(
             &path,
             meta.duration_ms,
@@ -499,7 +494,7 @@ mod tests {
         let meta = probe_video(&path).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true).unwrap();
+        let stab = Stabilizer::new(&cfg).unwrap();
         stab.prepare(
             &path,
             meta.duration_ms,
@@ -543,7 +538,7 @@ mod tests {
         let meta = probe_video(&path).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, false).unwrap();
+        let stab = Stabilizer::new(&cfg).unwrap();
         stab.prepare(
             &path,
             meta.duration_ms,
@@ -568,12 +563,12 @@ mod tests {
         }
 
         let proc_cfg = crate::config::ProcessingConfig::default();
-        let mut pipeline = crate::colour::ColourPipeline::new(false).unwrap();
+        let mut pipeline = crate::colour::ColourPipeline::new().unwrap();
 
         // Upload source frame once onto ReefShader's wgpu device so both paths execute
         // Gyroflow's wgpu backend on the exact same device (including software Lavapipe/WARP).
         let src_tex = {
-            let (device, queue, _) = pipeline.gpu_input_target(w, h).unwrap();
+            let (device, queue, _) = pipeline.gpu_input_target(w, h);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("stab-test-src"),
                 size: wgpu::Extent3d {
@@ -609,7 +604,7 @@ mod tests {
         // 1. CPU handoff path: Gyroflow wgpu -> CPU -> Colour wgpu -> CPU
         let mut stab_cpu_out = vec![0u16; src.len()];
         {
-            let (device, queue, _) = pipeline.gpu_input_target(w, h).unwrap();
+            let (device, queue, _) = pipeline.gpu_input_target(w, h);
             let mut buffers = Buffers {
                 input: BufferDescription {
                     size: (w as usize, h as usize, (w as usize) * 8),
@@ -652,7 +647,7 @@ mod tests {
 
         // 2. Direct GPU handoff path: Gyroflow wgpu -> WgpuTexture -> Colour wgpu -> CPU
         {
-            let (device, queue, in_tex) = pipeline.gpu_input_target(w, h).unwrap();
+            let (device, queue, in_tex) = pipeline.gpu_input_target(w, h);
             stab.stabilize_wgpu_texture_to_wgpu_texture(
                 3_000_000,
                 150,
@@ -700,7 +695,6 @@ mod tests {
 
         // Produce a valid MP4 without IMU/data tracks.
         let mut strip_cfg = crate::config::ProcessingConfig::default();
-        strip_cfg.force_cpu = true;
         strip_cfg.gyroflow.enabled = false;
         strip_cfg.scaling.enabled = true;
         strip_cfg.scaling.width = Some(160);
@@ -710,7 +704,7 @@ mod tests {
         let meta = probe_video(&no_imu).unwrap();
         let cfg = GyroflowConfig::default();
 
-        let stab = Stabilizer::new(&cfg, true).unwrap();
+        let stab = Stabilizer::new(&cfg).unwrap();
         let err = stab
             .prepare(
                 &no_imu,

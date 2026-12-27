@@ -156,18 +156,12 @@ impl Drop for WorkerHandle {
 }
 
 fn ensure_pipeline(
-    slot: &mut Option<(bool, ColourPipeline)>,
-    force_cpu: bool,
+    slot: &mut Option<ColourPipeline>,
 ) -> Result<&mut ColourPipeline, ReefShaderError> {
-    let needs_new = match slot {
-        Some((cached_cpu, _)) => *cached_cpu != force_cpu,
-        None => true,
-    };
-    if needs_new {
-        let pipeline = ColourPipeline::new(force_cpu)?;
-        *slot = Some((force_cpu, pipeline));
+    if slot.is_none() {
+        *slot = Some(ColourPipeline::new()?);
     }
-    Ok(&mut slot.as_mut().unwrap().1)
+    Ok(slot.as_mut().unwrap())
 }
 
 fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, evt: WorkerEvent) {
@@ -177,7 +171,7 @@ fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, evt: WorkerEvent) {
 
 fn worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>, ctx: egui::Context) {
     let mut session: Option<PreviewSession> = None;
-    let mut pipeline_slot: Option<(bool, ColourPipeline)> = None;
+    let mut pipeline_slot: Option<ColourPipeline> = None;
     let mut dive_log_cache: Option<(PathBuf, DiveLog)> = None;
     let mut creation_time_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
@@ -238,7 +232,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>, ctx
 fn handle_command(
     cmd: WorkerCommand,
     session: &mut Option<PreviewSession>,
-    pipeline_slot: &mut Option<(bool, ColourPipeline)>,
+    pipeline_slot: &mut Option<ColourPipeline>,
     dive_log_cache: &mut Option<(PathBuf, DiveLog)>,
     creation_time_cache: &mut HashMap<PathBuf, Option<String>>,
     evt_tx: &Sender<WorkerEvent>,
@@ -254,7 +248,7 @@ fn handle_command(
             match PreviewSession::open(&path) {
                 Ok(mut new_session) => {
                     let metadata = new_session.metadata().clone();
-                    match ensure_pipeline(pipeline_slot, config.force_cpu) {
+                    match ensure_pipeline(pipeline_slot) {
                         Ok(pipeline) => {
                             let colour_backend = pipeline.backend();
                             send_event(
@@ -318,7 +312,7 @@ fn handle_command(
                 return;
             };
             match sess.seek_to_secs(time_secs) {
-                Ok(true) => match ensure_pipeline(pipeline_slot, config.force_cpu) {
+                Ok(true) => match ensure_pipeline(pipeline_slot) {
                     Ok(pipeline) => {
                         match sess.render_current_frame(&config, pipeline, max_preview_size, false)
                         {
@@ -389,7 +383,7 @@ fn handle_command(
             };
 
             match decoded {
-                Ok(true) => match ensure_pipeline(pipeline_slot, config.force_cpu) {
+                Ok(true) => match ensure_pipeline(pipeline_slot) {
                     Ok(pipeline) => {
                         match sess.render_current_frame(&config, pipeline, max_preview_size, false)
                         {
@@ -430,7 +424,7 @@ fn handle_command(
                 return;
             };
             match sess.decode_next_frame() {
-                Ok(true) => match ensure_pipeline(pipeline_slot, config.force_cpu) {
+                Ok(true) => match ensure_pipeline(pipeline_slot) {
                     Ok(pipeline) => {
                         match sess.render_current_frame(
                             &config,
@@ -473,7 +467,7 @@ fn handle_command(
             let Some(sess) = session.as_mut() else {
                 return;
             };
-            match ensure_pipeline(pipeline_slot, config.force_cpu) {
+            match ensure_pipeline(pipeline_slot) {
                 Ok(pipeline) => {
                     match sess.render_current_frame(&config, pipeline, max_preview_size, false) {
                         Ok(frame) => send_event(evt_tx, ctx, WorkerEvent::FrameReady(frame)),
@@ -502,7 +496,7 @@ fn handle_command(
             let Some(sess) = session.as_mut() else {
                 return;
             };
-            match ensure_pipeline(pipeline_slot, config.force_cpu) {
+            match ensure_pipeline(pipeline_slot) {
                 Ok(pipeline) => {
                     match sess.analyze_current_frame(&config, pipeline, max_preview_size) {
                         Ok(fixed) => send_event(evt_tx, ctx, WorkerEvent::FrameAnalyzed(fixed)),
@@ -529,7 +523,7 @@ fn handle_command(
             time_secs,
             output_path,
             config,
-        } => match ensure_pipeline(pipeline_slot, config.force_cpu) {
+        } => match ensure_pipeline(pipeline_slot) {
             Ok(pipeline) => {
                 match export_snapshot_jpeg(&path, time_secs, &output_path, &config, pipeline) {
                     Ok((width, height)) => send_event(

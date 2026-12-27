@@ -5,15 +5,138 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::ancuti::{
-    AncutiTemporalState, compute_luma_stretch_from_hist, max_pyramid_levels,
-    validate_ancuti_config,
-};
-use crate::config::{FixedColourNorm, ProcessingConfig};
+use crate::config::{AncutiConfig, ColourNormConfig, FixedColourNorm, ProcessingConfig};
 use crate::crop::CropRect;
 use crate::error::{ReefShaderError, Result};
 use crate::lut::Lut3D;
 use crate::resize_gpu::GpuResizeEngine;
+
+/// Temporal EMA state for video-stable Ancuti white balance.
+#[derive(Debug, Clone, Default)]
+pub struct AncutiTemporalState {
+    prev_raw_means: Option<[f32; 3]>,
+    prev_wb_gains: Option<[f32; 3]>,
+}
+
+impl AncutiTemporalState {
+    pub fn reset(&mut self) {
+        self.prev_raw_means = None;
+        self.prev_wb_gains = None;
+    }
+
+    pub(crate) fn smooth_raw_means(
+        &mut self,
+        mut raw_means: [f32; 3],
+        temporal_smoothing: f32,
+    ) -> [f32; 3] {
+        let alpha_ema = 1.0 - temporal_smoothing;
+        if let Some(prev) = self.prev_raw_means {
+            for c in 0..3 {
+                raw_means[c] = raw_means[c] * alpha_ema + prev[c] * temporal_smoothing;
+            }
+        }
+        self.prev_raw_means = Some(raw_means);
+        raw_means
+    }
+
+    pub(crate) fn smooth_wb_gains(
+        &mut self,
+        comp_means: [f32; 3],
+        max_gain: f32,
+        temporal_smoothing: f32,
+    ) -> [f32; 3] {
+        let cm = [
+            comp_means[0].max(1e-4),
+            comp_means[1].max(1e-4),
+            comp_means[2].max(1e-4),
+        ];
+        let avg_mean = (cm[0] + cm[1] + cm[2]) / 3.0;
+        let mut wb_gains = [
+            (avg_mean / cm[0]).clamp(0.5, max_gain),
+            (avg_mean / cm[1]).clamp(0.5, max_gain),
+            (avg_mean / cm[2]).clamp(0.5, max_gain),
+        ];
+        let alpha_ema = 1.0 - temporal_smoothing;
+        if let Some(prev) = self.prev_wb_gains {
+            for c in 0..3 {
+                wb_gains[c] = wb_gains[c] * alpha_ema + prev[c] * temporal_smoothing;
+            }
+        }
+        self.prev_wb_gains = Some(wb_gains);
+        wb_gains
+    }
+}
+
+fn validate_ancuti_config(cfg: &AncutiConfig, norm: &ColourNormConfig) -> Result<()> {
+    if !cfg.compensation.is_finite() || !(0.0..=2.0).contains(&cfg.compensation) {
+        return Err(ReefShaderError::Message(format!(
+            "ancuti.compensation must be in [0.0, 2.0], got {}",
+            cfg.compensation
+        )));
+    }
+    if !cfg.gamma_contrast.is_finite() || !(0.5..=3.5).contains(&cfg.gamma_contrast) {
+        return Err(ReefShaderError::Message(format!(
+            "ancuti.gamma_contrast must be in [0.5, 3.5], got {}",
+            cfg.gamma_contrast
+        )));
+    }
+    if !cfg.sharpen_strength.is_finite() || !(0.0..=3.0).contains(&cfg.sharpen_strength) {
+        return Err(ReefShaderError::Message(format!(
+            "ancuti.sharpen_strength must be in [0.0, 3.0], got {}",
+            cfg.sharpen_strength
+        )));
+    }
+    if !(1..=8).contains(&cfg.pyramid_levels) {
+        return Err(ReefShaderError::Message(format!(
+            "ancuti.pyramid_levels must be in [1, 8], got {}",
+            cfg.pyramid_levels
+        )));
+    }
+    if !norm.temporal_smoothing.is_finite() || !(0.0..1.0).contains(&norm.temporal_smoothing) {
+        return Err(ReefShaderError::Message(format!(
+            "temporal_smoothing must be in [0.0, 1.0), got {}",
+            norm.temporal_smoothing
+        )));
+    }
+    if !norm.max_gain.is_finite() || norm.max_gain <= 0.0 {
+        return Err(ReefShaderError::Message(format!(
+            "max_gain must be positive and finite, got {}",
+            norm.max_gain
+        )));
+    }
+    Ok(())
+}
+
+fn compute_luma_stretch_from_hist(hist: &[u32; 1024], total: u32, max_gain: f32) -> (f32, f32) {
+    let lo_target = ((total as f64) * 0.005).round() as u32;
+    let hi_target = ((total as f64) * 0.995).round() as u32;
+    let (mut l_min, mut l_max) = (0.0f32, 1.0f32);
+    let mut cum = 0u32;
+    let mut got_lo = false;
+    for (bin, &c) in hist.iter().enumerate() {
+        cum = cum.saturating_add(c);
+        if !got_lo && cum >= lo_target {
+            l_min = bin as f32 / 1023.0;
+            got_lo = true;
+        }
+        if cum >= hi_target {
+            l_max = bin as f32 / 1023.0;
+            break;
+        }
+    }
+    let stretch_gain = (1.0 / (l_max - l_min).max(1e-4)).clamp(1.0, max_gain);
+    (l_min, stretch_gain)
+}
+
+fn max_pyramid_levels(w: usize, h: usize) -> usize {
+    let mut min_dim = w.min(h);
+    let mut levels = 1usize;
+    while min_dim >= 8 && levels < 8 {
+        min_dim = min_dim.div_ceil(2);
+        levels += 1;
+    }
+    levels
+}
 
 const HIST_BINS: usize = 1024;
 const MAX_PARAM_SLOTS: usize = 96;

@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
-use crate::ancuti::{AncutiTemporalState, apply_ancuti_rgb, build_pow_lut, sample_lut_01};
-use crate::ancuti_gpu::{GpuAncutiEngine, PixelIo};
+use crate::ancuti_gpu::{AncutiTemporalState, GpuAncutiEngine, PixelIo};
 use crate::dehaze_gpu::GpuUdcpEngine;
 use crate::config::{
     AUTO_WB_B_MAX, AUTO_WB_B_MIN, AUTO_WB_R_MIN, ColourNormConfig, ColourNormMethod,
     ColourProfile, FixedColourNorm, LinearMapping, LutSource, ProcessingConfig,
 };
-use crate::crop::{CropRect, crop_and_resize_rgba16};
+use crate::crop::CropRect;
 use crate::error::{ReefShaderError, Result};
 use crate::gpu::GpuContext;
 use crate::lut::Lut3D;
@@ -183,51 +181,34 @@ impl ColourState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColourBackend {
     Wgpu,
-    Cpu,
 }
 
 impl ColourBackend {
     pub fn name(self) -> &'static str {
         match self {
             ColourBackend::Wgpu => "wgpu",
-            ColourBackend::Cpu => "cpu",
         }
     }
 }
 
 pub struct ColourPipeline {
-    backend: PipelineBackend,
+    engine: GpuColourEngine,
     state: ColourState,
     lut_cache: Option<(LutSource, Lut3D)>,
     detected_colour_profile: Option<ColourProfile>,
 }
 
-enum PipelineBackend {
-    Gpu(GpuColourEngine),
-    Cpu,
-}
-
 impl ColourPipeline {
-    pub fn new(force_cpu: bool) -> Result<Self> {
-        if force_cpu {
-            log::info!("Using CPU colour pipeline (--cpu requested)");
-            return Ok(Self {
-                backend: PipelineBackend::Cpu,
-                state: ColourState::default(),
-                lut_cache: None,
-                detected_colour_profile: None,
-            });
-        }
-
+    pub fn new() -> Result<Self> {
         let engine = GpuContext::new()
             .and_then(GpuColourEngine::new)
             .map_err(|err| {
                 ReefShaderError::Message(format!(
-                    "Failed to initialize wgpu GPU colour pipeline ({err}); pass --cpu to run on CPU"
+                    "Failed to initialize wgpu colour pipeline: {err}"
                 ))
             })?;
         Ok(Self {
-            backend: PipelineBackend::Gpu(engine),
+            engine,
             state: ColourState::default(),
             lut_cache: None,
             detected_colour_profile: None,
@@ -239,10 +220,7 @@ impl ColourPipeline {
     }
 
     pub fn backend(&self) -> ColourBackend {
-        match &self.backend {
-            PipelineBackend::Gpu(_) => ColourBackend::Wgpu,
-            PipelineBackend::Cpu => ColourBackend::Cpu,
-        }
+        ColourBackend::Wgpu
     }
 
     pub fn reset_temporal_state(&mut self) {
@@ -283,21 +261,14 @@ impl ColourPipeline {
     /// Ensures the GPU input `Rgba16Uint` texture is allocated for `(width, height)` and returns
     /// `(device, queue, in_tex)` so an upstream GPU stage (e.g. Gyroflow `WgpuTexture`) can
     /// render directly into it with zero copies and no row-alignment constraints.
-    ///
-    /// Returns `None` if this pipeline is running on the CPU backend.
     pub fn gpu_input_target(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture)> {
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                let _ = engine.ensure_buffers(width, height, false);
-                let bufs = engine.buffers.as_ref().unwrap();
-                Some((&engine.ctx.device, &engine.ctx.queue, &bufs.in_tex))
-            }
-            PipelineBackend::Cpu => None,
-        }
+    ) -> (&wgpu::Device, &wgpu::Queue, &wgpu::Texture) {
+        let _ = self.engine.ensure_buffers(width, height, false);
+        let bufs = self.engine.buffers.as_ref().unwrap();
+        (&self.engine.ctx.device, &self.engine.ctx.queue, &bufs.in_tex)
     }
 
     /// Uploads a decoded FFmpeg 4:2:0 YUV frame (`YUV420P`, `YUV420P10LE`, `NV12`, `P010LE`)
@@ -305,7 +276,7 @@ impl ColourPipeline {
     /// `WgpuTexture` input, while also ensuring `in_tex` is allocated as Gyroflow's
     /// zero-copy `WgpuTexture` render target.
     ///
-    /// Returns `None` if running on CPU or if the frame's pixel format is unsupported.
+    /// Returns `None` if the frame's pixel format is unsupported.
     #[cfg(feature = "ffmpeg")]
     pub fn upload_yuv_for_stabilizer(
         &mut self,
@@ -313,37 +284,37 @@ impl ColourPipeline {
     ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture, &wgpu::Texture)> {
         let (fmt, w, h, full_range, y_data, y_stride, u_data, u_stride, v_data) =
             crate::yuv_gpu::extract_ffmpeg_yuv_planes(frame)?;
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                let _ = engine.ensure_buffers(w, h, false);
-                let yuv = engine
-                    .yuv
-                    .get_or_insert_with(|| GpuYuvEngine::new(&engine.ctx.device));
-                let tex = yuv.convert_to_texture(
-                    &engine.ctx.device,
-                    &engine.ctx.queue,
-                    w,
-                    h,
-                    fmt,
-                    full_range,
-                    y_data,
-                    y_stride,
-                    u_data,
-                    u_stride,
-                    v_data,
-                );
-                let bufs = engine.buffers.as_ref().unwrap();
-                Some((&engine.ctx.device, &engine.ctx.queue, tex, &bufs.in_tex))
-            }
-            PipelineBackend::Cpu => None,
-        }
+        let _ = self.engine.ensure_buffers(w, h, false);
+        let yuv = self
+            .engine
+            .yuv
+            .get_or_insert_with(|| GpuYuvEngine::new(&self.engine.ctx.device));
+        let tex = yuv.convert_to_texture(
+            &self.engine.ctx.device,
+            &self.engine.ctx.queue,
+            w,
+            h,
+            fmt,
+            full_range,
+            y_data,
+            y_stride,
+            u_data,
+            u_stride,
+            v_data,
+        );
+        let bufs = self.engine.buffers.as_ref().unwrap();
+        Some((
+            &self.engine.ctx.device,
+            &self.engine.ctx.queue,
+            tex,
+            &bufs.in_tex,
+        ))
     }
 
     /// Uploads a decoded FFmpeg 4:2:0 YUV frame onto the GPU and converts it directly into this
     /// pipeline's `in_tex` `Rgba16Uint` texture (for use when stabilization is disabled).
     ///
-    /// Returns `true` if uploaded and converted on GPU, or `false` if running on CPU or the
-    /// pixel format is unsupported.
+    /// Returns `true` if uploaded and converted on GPU, or `false` if the pixel format is unsupported.
     #[cfg(feature = "ffmpeg")]
     pub fn upload_yuv_to_gpu_input(&mut self, frame: &ffmpeg_next::frame::Video) -> bool {
         let Some((fmt, w, h, full_range, y_data, y_stride, u_data, u_stride, v_data)) =
@@ -351,31 +322,27 @@ impl ColourPipeline {
         else {
             return false;
         };
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                let _ = engine.ensure_buffers(w, h, false);
-                let yuv = engine
-                    .yuv
-                    .get_or_insert_with(|| GpuYuvEngine::new(&engine.ctx.device));
-                let bufs = engine.buffers.as_ref().unwrap();
-                yuv.convert_into_texture(
-                    &engine.ctx.device,
-                    &engine.ctx.queue,
-                    w,
-                    h,
-                    fmt,
-                    full_range,
-                    y_data,
-                    y_stride,
-                    u_data,
-                    u_stride,
-                    v_data,
-                    &bufs.in_tex_view,
-                );
-                true
-            }
-            PipelineBackend::Cpu => false,
-        }
+        let _ = self.engine.ensure_buffers(w, h, false);
+        let yuv = self
+            .engine
+            .yuv
+            .get_or_insert_with(|| GpuYuvEngine::new(&self.engine.ctx.device));
+        let bufs = self.engine.buffers.as_ref().unwrap();
+        yuv.convert_into_texture(
+            &self.engine.ctx.device,
+            &self.engine.ctx.queue,
+            w,
+            h,
+            fmt,
+            full_range,
+            y_data,
+            y_stride,
+            u_data,
+            u_stride,
+            v_data,
+            &bufs.in_tex_view,
+        );
+        true
     }
 
     /// Processes a full-resolution `RGBA16` frame that is already resident in this pipeline's
@@ -501,80 +468,38 @@ impl ColourPipeline {
         let is_ancuti =
             config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti;
 
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                if matches!(io, PixelIo::GpuInput(_)) {
-                    let matches = engine
-                        .buffers
-                        .as_ref()
-                        .is_some_and(|b| b.width == src_w && b.height == src_h);
-                    if !matches {
-                        return Err(ReefShaderError::Message(format!(
-                            "GPU input texture was not prepared for {src_w}x{src_h}; call gpu_input_target() first"
-                        )));
-                    }
-                }
-                if is_ancuti {
-                    engine.process_rgba16_ancuti_io(
-                        io,
-                        src_w,
-                        src_h,
-                        resize_target,
-                        config,
-                        active_lut,
-                        &mut self.state,
-                    )
-                } else {
-                    engine.process_rgba16_inner(
-                        io,
-                        src_w,
-                        src_h,
-                        resize_target,
-                        config,
-                        active_lut,
-                        &mut self.state,
-                    )
-                }
+        if matches!(io, PixelIo::GpuInput(_)) {
+            let matches = self
+                .engine
+                .buffers
+                .as_ref()
+                .is_some_and(|b| b.width == src_w && b.height == src_h);
+            if !matches {
+                return Err(ReefShaderError::Message(format!(
+                    "GPU input texture was not prepared for {src_w}x{src_h}; call gpu_input_target() first"
+                )));
             }
-            PipelineBackend::Cpu => {
-                let lut = active_lut.map(|(_, l)| l);
-                let run_cpu = |buf: &mut [u16], state: &mut ColourState| -> Result<()> {
-                    if is_ancuti {
-                        process_rgba16_ancuti(buf, src_w, src_h, config, lut, state)
-                    } else {
-                        process_rgba16_cpu(buf, src_w, src_h, config, lut, state)
-                    }
-                };
-                match io {
-                    PixelIo::GpuInput(_) => Err(ReefShaderError::Message(
-                        "process_gpu_input_and_crop_rgba16 called on CPU colour pipeline"
-                            .to_string(),
-                    )),
-                    PixelIo::InPlace(buf) => run_cpu(buf, &mut self.state),
-                    PixelIo::Separate(src, dst) => match resize_target {
-                        None => {
-                            dst.copy_from_slice(src);
-                            run_cpu(dst, &mut self.state)
-                        }
-                        Some((crop, dst_w, dst_h)) => {
-                            let mut full = src.to_vec();
-                            run_cpu(&mut full, &mut self.state)?;
-                            let mut resized = Vec::new();
-                            crop_and_resize_rgba16(
-                                &full,
-                                src_w,
-                                src_h,
-                                crop,
-                                &mut resized,
-                                dst_w,
-                                dst_h,
-                            )?;
-                            dst.copy_from_slice(&resized);
-                            Ok(())
-                        }
-                    },
-                }
-            }
+        }
+        if is_ancuti {
+            self.engine.process_rgba16_ancuti_io(
+                io,
+                src_w,
+                src_h,
+                resize_target,
+                config,
+                active_lut,
+                &mut self.state,
+            )
+        } else {
+            self.engine.process_rgba16_inner(
+                io,
+                src_w,
+                src_h,
+                resize_target,
+                config,
+                active_lut,
+                &mut self.state,
+            )
         }
     }
 }
@@ -810,238 +735,6 @@ fn compute_fixed_colour_params(
         wb_gains[2] * exposure_gain,
     ];
     Ok((wb_gains, luma_min_lin, exposure_gain, display_gains))
-}
-
-pub fn process_rgba16_ancuti(
-    pixels: &mut [u16],
-    width: u32,
-    height: u32,
-    config: &ProcessingConfig,
-    lut: Option<&Lut3D>,
-    state: &mut ColourState,
-) -> Result<()> {
-    let w = width as usize;
-    let h = height as usize;
-    let len = w * h;
-    let inv_65535 = 1.0 / 65535.0;
-
-    let mut rgb = std::mem::take(&mut state.ancuti_state.scratch.rgb_work);
-    rgb.resize(len, [0.0; 3]);
-
-    let chunk_px = 65_536usize.max(w * 8);
-    rgb.par_chunks_mut(chunk_px)
-        .zip(pixels.par_chunks(chunk_px * 4))
-        .for_each(|(rgb_chunk, px_chunk)| {
-            if let Some(l) = lut {
-                for (dst, src) in rgb_chunk.iter_mut().zip(px_chunk.chunks_exact(4)) {
-                    let px = [
-                        src[0] as f32 * inv_65535,
-                        src[1] as f32 * inv_65535,
-                        src[2] as f32 * inv_65535,
-                    ];
-                    *dst = l.sample(px);
-                }
-            } else {
-                for (dst, src) in rgb_chunk.iter_mut().zip(px_chunk.chunks_exact(4)) {
-                    *dst = [
-                        src[0] as f32 * inv_65535,
-                        src[1] as f32 * inv_65535,
-                        src[2] as f32 * inv_65535,
-                    ];
-                }
-            }
-        });
-
-    let res = apply_ancuti_rgb(&mut rgb, w, h, &config.colour_norm, &mut state.ancuti_state);
-    let wb_gains = match res {
-        Ok(g) => g,
-        Err(e) => {
-            state.ancuti_state.scratch.rgb_work = rgb;
-            return Err(e);
-        }
-    };
-    state.last_gains = wb_gains;
-    state.last_mins = [0.0; 3];
-    state.last_maxs = [1.0; 3];
-    state.last_colour_params = FixedColourNorm::default();
-    state.last_exposure_gain = 1.0;
-
-    let apply_gamma = config.gamma.enabled && (config.gamma.gamma - 1.0).abs() >= 1e-6;
-    let out_gamma_lut = apply_gamma.then(|| build_pow_lut(config.gamma.gamma));
-
-    pixels
-        .par_chunks_mut(w * 4)
-        .zip(rgb.par_chunks(w))
-        .for_each(|(px_row, rgb_row)| {
-            if let Some(ref glut) = out_gamma_lut {
-                for x in 0..w {
-                    let off = x * 4;
-                    let p = rgb_row[x];
-                    px_row[off] = (sample_lut_01(glut, p[0]) * 65535.0).round() as u16;
-                    px_row[off + 1] = (sample_lut_01(glut, p[1]) * 65535.0).round() as u16;
-                    px_row[off + 2] = (sample_lut_01(glut, p[2]) * 65535.0).round() as u16;
-                }
-            } else {
-                for x in 0..w {
-                    let off = x * 4;
-                    let p = rgb_row[x];
-                    px_row[off] = (p[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    px_row[off + 1] = (p[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    px_row[off + 2] = (p[2].clamp(0.0, 1.0) * 65535.0).round() as u16;
-                }
-            }
-        });
-
-    state.ancuti_state.scratch.rgb_work = rgb;
-    Ok(())
-}
-
-pub fn process_rgba16_cpu(
-    pixels: &mut [u16],
-    width: u32,
-    height: u32,
-    config: &ProcessingConfig,
-    lut: Option<&Lut3D>,
-    state: &mut ColourState,
-) -> Result<()> {
-    let w = width as usize;
-    let h = height as usize;
-    let norm = &config.colour_norm;
-    let inv_65535 = 1.0 / 65535.0;
-
-    // 1. Convert input -> optional LUT -> Rec.709 EOTF (linear light).
-    let mut lin_rgb = vec![[0.0f32; 3]; w * h];
-    for i in 0..(w * h) {
-        let off = i * 4;
-        let mut rgb = [
-            pixels[off] as f32 * inv_65535,
-            pixels[off + 1] as f32 * inv_65535,
-            pixels[off + 2] as f32 * inv_65535,
-        ];
-        if let Some(l) = lut {
-            rgb = l.sample(rgb);
-        }
-        lin_rgb[i] = [
-            rec709_to_linear(rgb[0]),
-            rec709_to_linear(rgb[1]),
-            rec709_to_linear(rgb[2]),
-        ];
-    }
-
-    // 2. Optional linear-light UDCP backscatter dehazing.
-    if norm.dehaze > 1e-4 {
-        crate::dehaze::apply_udcp_dehaze_linear(&mut lin_rgb, w, h, norm.dehaze, 0.30);
-    }
-
-    let (wb_gains, luma_min_lin, exposure_gain) = if norm.enabled {
-        if let Some(fixed) = norm.fixed {
-            let (wb, l_min, exp_gain, display_gains) = compute_fixed_colour_params(fixed, norm)?;
-            state.last_mins = [fixed.luma_min; 3];
-            state.last_maxs = [fixed.luma_max; 3];
-            state.last_gains = display_gains;
-            state.last_colour_params = fixed;
-            state.last_exposure_gain = exp_gain;
-            (wb, l_min, exp_gain)
-        } else {
-            if norm.downsample_win == 0 {
-                return Err(ReefShaderError::Message(
-                    "colour_norm.downsample_win must be greater than 0".to_string(),
-                ));
-            }
-            let win = norm.downsample_win as usize;
-            let ds_w = w.div_ceil(win);
-            let ds_h = h.div_ceil(win);
-            let mut hist = [0u32; HIST_LEN];
-            let block_area = (win * win) as f32;
-            let bin_scale = (HIST_BINS - 1) as f32;
-
-            for by in 0..ds_h {
-                let base_y = by * win;
-                for bx in 0..ds_w {
-                    let base_x = bx * win;
-                    let mut sum = [0.0f32; 3];
-                    for dy in 0..win {
-                        let cy = (base_y + dy).min(h - 1);
-                        for dx in 0..win {
-                            let cx = (base_x + dx).min(w - 1);
-                            let p = lin_rgb[cy * w + cx];
-                            sum[0] += p[0];
-                            sum[1] += p[1];
-                            sum[2] += p[2];
-                        }
-                    }
-                    let avg_lin = [
-                        (sum[0] / block_area).clamp(0.0, 1.0),
-                        (sum[1] / block_area).clamp(0.0, 1.0),
-                        (sum[2] / block_area).clamp(0.0, 1.0),
-                    ];
-                    for c in 0..3 {
-                        let avg_709 = linear_to_rec709(avg_lin[c]);
-                        let bin = (avg_709 * bin_scale).round() as usize;
-                        hist[c * HIST_BINS + bin.min(HIST_BINS - 1)] += 1;
-                    }
-                    let luma_lin =
-                        0.2126 * avg_lin[0] + 0.7152 * avg_lin[1] + 0.0722 * avg_lin[2];
-                    let luma_709 = linear_to_rec709(luma_lin);
-                    let bin_l = (luma_709 * bin_scale).round() as usize;
-                    hist[3 * HIST_BINS + bin_l.min(HIST_BINS - 1)] += 1;
-                }
-            }
-
-            let auto = compute_auto_colour_params(&hist, (ds_w * ds_h) as u32, norm, state)?;
-            state.last_mins = auto.mins_709;
-            state.last_maxs = auto.maxs_709;
-            state.last_gains = auto.display_gains;
-            state.last_colour_params = auto.fixed_params;
-            state.last_exposure_gain = auto.exposure_gain;
-            (auto.wb_gains, auto.luma_min_lin, auto.exposure_gain)
-        }
-    } else {
-        state.last_mins = [0.0; 3];
-        state.last_maxs = [1.0; 3];
-        state.last_gains = [1.0; 3];
-        state.last_colour_params = FixedColourNorm::default();
-        state.last_exposure_gain = 1.0;
-        ([1.0; 3], 0.0, 1.0)
-    };
-
-    let gamma = config.gamma.gamma;
-    let gamma_enabled = config.gamma.enabled;
-    let norm_enabled = norm.enabled;
-    let shoulder_knee = norm.highlight_rolloff;
-
-    for y in 0..h {
-        let row_off = y * w * 4;
-        for x in 0..w {
-            let off = row_off + x * 4;
-            let mut rgb = lin_rgb[y * w + x];
-            if norm_enabled {
-                // Stage 2: Pure Multiplicative White Balance (green WB fixed at 1.0).
-                for c in 0..3 {
-                    rgb[c] *= wb_gains[c];
-                }
-                // Stage 3: Luminance-only Exposure & Black-Floor.
-                let luma_wb = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                if luma_wb > 1e-6 {
-                    let luma_out = ((luma_wb - luma_min_lin) * exposure_gain).max(0.0);
-                    let scale = luma_out / luma_wb;
-                    for c in 0..3 {
-                        rgb[c] *= scale;
-                    }
-                }
-            }
-            rgb = soft_shoulder_rgb(rgb, shoulder_knee);
-            for c in 0..3 {
-                let mut v = linear_to_rec709(rgb[c]);
-                if gamma_enabled {
-                    v = v.max(0.0).powf(gamma);
-                }
-                pixels[off + c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 struct GpuBuffers {
@@ -1719,7 +1412,6 @@ mod tests {
         let original = pixels.clone();
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gamma.enabled = false;
         cfg.colour_norm.method = ColourNormMethod::Udcp;
         cfg.colour_norm.downsample_win = 1;
@@ -1728,7 +1420,7 @@ mod tests {
         cfg.colour_norm.max_channel_ratio = 10.0;
         cfg.colour_norm.max_gain = 10.0;
 
-        let mut pipeline = ColourPipeline::new(true).unwrap();
+        let mut pipeline = ColourPipeline::new().unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
         // Red gain is clamped at max_gain (10.0), boosting red across the full frame.
@@ -1766,7 +1458,6 @@ LUT_3D_SIZE 2
         }
 
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.lut.profile = crate::config::InputColourConfig::Explicit(
             crate::config::ColourProfile::CustomLut,
         );
@@ -1776,7 +1467,7 @@ LUT_3D_SIZE 2
         cfg.colour_norm.highlight_rolloff = 1.0;
         cfg.gamma.enabled = false;
 
-        let mut pipeline = ColourPipeline::new(true).unwrap();
+        let mut pipeline = ColourPipeline::new().unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
         let _ = std::fs::remove_file(&lut_path);
@@ -1832,7 +1523,6 @@ LUT_3D_SIZE 2
     fn fixed_colour_norm_applies_exact_bounds_and_records_metrics() {
         let mut pixels = vec![16384u16, 16384, 16384, 65535]; // ~0.25 Rec.709 grey
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.gamma.enabled = false;
         cfg.colour_norm.method = ColourNormMethod::Udcp;
         cfg.colour_norm.dehaze = 0.0;
@@ -1845,7 +1535,7 @@ LUT_3D_SIZE 2
         };
         cfg.colour_norm.fixed = Some(fixed);
 
-        let mut pipeline = ColourPipeline::new(true).unwrap();
+        let mut pipeline = ColourPipeline::new().unwrap();
         pipeline.process_rgba16(&mut pixels, 1, 1, &cfg).unwrap();
 
         let expected_exp = 1.0 / rec709_to_linear(0.8);
@@ -1883,13 +1573,12 @@ LUT_3D_SIZE 2
         }
         let orig = pixels.clone();
         let mut cfg = ProcessingConfig::default();
-        cfg.force_cpu = true;
         cfg.colour_norm.method = ColourNormMethod::Ancuti;
         cfg.colour_norm.temporal_smoothing = 0.0;
         cfg.gamma.enabled = true;
         cfg.gamma.gamma = 1.1;
 
-        let mut pipeline = ColourPipeline::new(true).unwrap();
+        let mut pipeline = ColourPipeline::new().unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
         // Red channel should be boosted across the full frame.
@@ -1897,129 +1586,5 @@ LUT_3D_SIZE 2
         assert!(pixels[mid_left] > orig[mid_left] * 2);
         let mid_right = ((h / 2) * w + 3 * w / 4) as usize * 4;
         assert!(pixels[mid_right] > orig[mid_right] * 2);
-    }
-
-    #[test]
-    #[ignore = "requires GPU adapter"]
-    fn gpu_ancuti_matches_cpu_ancuti() {
-        let w = 130u32; // non-multiple of 16 to exercise boundary & odd pyramid dims
-        let h = 98u32;
-        let mut base_pixels = vec![0u16; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let off = ((y * w + x) * 4) as usize;
-                let tx = x as f32 / (w - 1) as f32;
-                let ty = y as f32 / (h - 1) as f32;
-                let wave = ((x as f32 * 0.25).sin() * (y as f32 * 0.2).cos()) * 0.08;
-                base_pixels[off] = ((0.05 + 0.10 * tx + wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 1] = ((0.25 + 0.45 * ty + wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 2] =
-                    ((0.35 + 0.45 * (1.0 - tx) - wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 3] = 65535;
-            }
-        }
-
-        let mut cfg = ProcessingConfig::default();
-        cfg.colour_norm.method = ColourNormMethod::Ancuti;
-        cfg.colour_norm.temporal_smoothing = 0.0;
-        cfg.colour_norm.ancuti.pyramid_levels = 3;
-        cfg.gamma.enabled = true;
-        cfg.gamma.gamma = 1.0;
-
-        let mut cpu_px = base_pixels.clone();
-        let mut gpu_px = base_pixels.clone();
-
-        let mut cpu_pipe = ColourPipeline::new(true).unwrap();
-        let mut gpu_pipe = ColourPipeline::new(false).unwrap();
-
-        cpu_pipe.process_rgba16(&mut cpu_px, w, h, &cfg).unwrap();
-        gpu_pipe.process_rgba16(&mut gpu_px, w, h, &cfg).unwrap();
-
-        for c in 0..3 {
-            let dg = (cpu_pipe.last_gains()[c] - gpu_pipe.last_gains()[c]).abs();
-            assert!(
-                dg < 2e-3,
-                "WB gain mismatch on channel {c}: cpu={:?} vs gpu={:?}",
-                cpu_pipe.last_gains(),
-                gpu_pipe.last_gains()
-            );
-        }
-
-        let mut max_diff = 0.0f32;
-        let mut sum_diff = 0.0f64;
-        let mut count = 0usize;
-        for (c, g) in cpu_px.chunks_exact(4).zip(gpu_px.chunks_exact(4)) {
-            assert_eq!(c[3], g[3], "alpha channel should be preserved");
-            for ch in 0..3 {
-                let d = (c[ch] as f32 - g[ch] as f32).abs() / 65535.0;
-                if d > max_diff {
-                    max_diff = d;
-                }
-                sum_diff += f64::from(d);
-                count += 1;
-            }
-        }
-        let mean_diff = sum_diff / count as f64;
-        assert!(
-            mean_diff < 0.005 && max_diff < 0.025,
-            "GPU vs CPU Ancuti mismatch: mean_diff={mean_diff:.6}, max_diff={max_diff:.6}"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires GPU adapter"]
-    fn gpu_udcp_matches_cpu_udcp() {
-        let w = 512u32;
-        let h = 384u32;
-        let mut base_pixels = vec![0u16; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let off = ((y * w + x) * 4) as usize;
-                let tx = x as f32 / (w - 1) as f32;
-                let ty = y as f32 / (h - 1) as f32;
-                let wave = ((x as f32 * 0.15).sin() * (y as f32 * 0.12).cos()) * 0.06;
-                base_pixels[off] = ((0.06 + 0.12 * tx + wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 1] = ((0.25 + 0.45 * ty + wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 2] =
-                    ((0.35 + 0.45 * (1.0 - tx) - wave).clamp(0.0, 1.0) * 65535.0) as u16;
-                base_pixels[off + 3] = 65535;
-            }
-        }
-
-        let mut cfg = ProcessingConfig::default();
-        cfg.colour_norm.method = ColourNormMethod::Udcp;
-        cfg.colour_norm.dehaze = 0.50;
-        cfg.colour_norm.temporal_smoothing = 0.0;
-        cfg.gamma.enabled = true;
-        cfg.gamma.gamma = 1.0;
-
-        let mut cpu_px = base_pixels.clone();
-        let mut gpu_px = base_pixels.clone();
-
-        let mut cpu_pipe = ColourPipeline::new(true).unwrap();
-        let mut gpu_pipe = ColourPipeline::new(false).unwrap();
-
-        cpu_pipe.process_rgba16(&mut cpu_px, w, h, &cfg).unwrap();
-        gpu_pipe.process_rgba16(&mut gpu_px, w, h, &cfg).unwrap();
-
-        let mut max_diff = 0.0f32;
-        let mut sum_diff = 0.0f64;
-        let mut count = 0usize;
-        for (c, g) in cpu_px.chunks_exact(4).zip(gpu_px.chunks_exact(4)) {
-            assert_eq!(c[3], g[3], "alpha channel should be preserved");
-            for ch in 0..3 {
-                let d = (c[ch] as f32 - g[ch] as f32).abs() / 65535.0;
-                if d > max_diff {
-                    max_diff = d;
-                }
-                sum_diff += f64::from(d);
-                count += 1;
-            }
-        }
-        let mean_diff = sum_diff / count as f64;
-        assert!(
-            mean_diff < 0.005 && max_diff < 0.015,
-            "GPU vs CPU UDCP mismatch: mean_diff={mean_diff:.6}, max_diff={max_diff:.6}"
-        );
     }
 }

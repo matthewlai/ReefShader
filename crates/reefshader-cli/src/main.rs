@@ -152,10 +152,6 @@ struct Cli {
     #[arg(long)]
     quality: Option<u32>,
 
-    /// Force CPU colour processing instead of wgpu GPU compute
-    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
-    cpu: bool,
-
     /// Subsurface Git dive log directory (enables dive telemetry overlay)
     #[arg(long)]
     dive_log: Option<PathBuf>,
@@ -263,7 +259,6 @@ fn main() -> Result<()> {
         None if cli.quality.is_some() => RateControlMode::Quality,
         None => RateControlMode::Bitrate,
     };
-    config.force_cpu = cli.cpu;
 
     if let Some(dive_log_dir) = cli.dive_log {
         config.dive_overlay.enabled = true;
@@ -315,7 +310,6 @@ mod tests {
         assert!(cli.horizon_lock.is_none());
         assert!(cli.lens_profile.is_none());
         assert!(!cli.side_by_side);
-        assert!(!cli.cpu);
     }
 
     #[test]
@@ -331,7 +325,6 @@ mod tests {
             "--gyroflow=false",
             "--underwater=false",
             "--side-by-side",
-            "--cpu=true",
         ])
         .unwrap();
         assert!(!cli.colour_norm);
@@ -339,7 +332,6 @@ mod tests {
         assert!(!cli.gyroflow);
         assert!(!cli.underwater);
         assert!(cli.side_by_side);
-        assert!(cli.cpu);
     }
 
     #[test]

@@ -118,9 +118,7 @@ jobs:
         run: cargo check --release --workspace --all-targets
 
       - name: Run tests
-        run: |
-          cargo test --release --workspace
-          cargo test --release -p reefshader-core --lib colour::tests -- --ignored
+        run: cargo test --release --workspace
 
       - name: Build release CLI binary
         run: cargo build --release --bin reefshader

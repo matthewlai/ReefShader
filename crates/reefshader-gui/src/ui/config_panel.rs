@@ -1273,21 +1273,6 @@ pub fn show_config_panel(
                             }
                         }
                     }
-
-                    egui::CollapsingHeader::new(RichText::new("Advanced").small())
-                        .id_salt("encode_advanced")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            if ui
-                                .checkbox(
-                                    &mut global_export.force_cpu,
-                                    "Force CPU processing (disable GPU)",
-                                )
-                                .changed()
-                            {
-                                preview_changed = true;
-                            }
-                        });
                 });
             });
         });

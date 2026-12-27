@@ -149,9 +149,6 @@ fn main() {
                 i += 1;
                 cfg.colour_norm.ancuti.pyramid_levels = args[i].parse().unwrap();
             }
-            "--cpu" => {
-                cfg.force_cpu = true;
-            }
             other => panic!("Unknown arg: {other}"),
         }
         i += 1;
@@ -164,7 +161,7 @@ fn main() {
         .collect();
     files.sort();
 
-    let mut pipeline = ColourPipeline::new(cfg.force_cpu).unwrap();
+    let mut pipeline = ColourPipeline::new().unwrap();
     for file in files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         let (w, h, mut buf) = load_png_rgba16(&file);

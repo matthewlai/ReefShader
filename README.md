@@ -95,11 +95,14 @@ sudo apt-get install -y \
   libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev \
   libssl-dev libdbus-1-dev libfontconfig1-dev \
   libwayland-dev libxkbcommon-dev libx11-dev \
-  libxcb-shape0-dev libxcb-xfixes0-dev
+  libxcb-shape0-dev libxcb-xfixes0-dev \
+  mesa-vulkan-drivers
 
 cargo build --release --bin reefshader
 cargo build --release --bin reefshader-gui
 ```
+
+`mesa-vulkan-drivers` provides both hardware Vulkan drivers (for Intel/AMD GPUs) and Mesa **Lavapipe**, a CPU software Vulkan implementation.
 
 ### Windows
 

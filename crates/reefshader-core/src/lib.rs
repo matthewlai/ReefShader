@@ -1,9 +1,7 @@
-pub mod ancuti;
 mod ancuti_gpu;
 pub mod colour;
 pub mod config;
 pub mod crop;
-pub mod dehaze;
 mod dehaze_gpu;
 pub mod error;
 pub mod gpu;
@@ -58,7 +56,7 @@ pub fn process_video_with_progress(
     );
 
     let stabilizer = if config.gyroflow.enabled {
-        let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
+        let stab = Stabilizer::new(&config.gyroflow)?;
         stab.prepare(
             input,
             meta.duration_ms,
@@ -97,7 +95,7 @@ pub fn process_video_with_progress(
         None
     };
 
-    let mut pipeline = ColourPipeline::new(config.force_cpu)?;
+    let mut pipeline = ColourPipeline::new()?;
     let summary = video::transcode_video_with_progress(
         input,
         output,
