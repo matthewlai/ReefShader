@@ -1,4 +1,8 @@
+use std::sync::Mutex;
+
 use crate::error::{ReefShaderError, Result};
+
+static SHARED_GPU: Mutex<Option<GpuContext>> = Mutex::new(None);
 
 /// Human-readable description of the active `wgpu` adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +24,7 @@ impl GpuAdapterInfo {
 
 /// Shared wgpu GPU context used by ReefShader's color-correction compute shaders
 /// (and later shared directly with egui).
+#[derive(Clone)]
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -29,8 +34,18 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// Returns a handle to the process-wide shared `wgpu` device, initializing it
+    /// once on first use. Sharing a single `Instance`/`Device` avoids redundant
+    /// adapter enumeration and prevents concurrent DX12/WARP device creation and
+    /// teardown races (notably `STATUS_ACCESS_VIOLATION` on Windows CI).
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::new_async())
+        let mut guard = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = guard.as_ref() {
+            return Ok(ctx.clone());
+        }
+        let ctx = pollster::block_on(Self::new_async())?;
+        *guard = Some(ctx.clone());
+        Ok(ctx)
     }
 
     pub fn adapter_info(&self) -> GpuAdapterInfo {

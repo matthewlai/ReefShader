@@ -1,6 +1,6 @@
 //! wgpu GPU compute backend for Ancuti et al. (2018) underwater enhancement.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -808,12 +808,9 @@ impl GpuAncutiEngine {
         dst: &mut [T],
     ) -> Result<()> {
         let slice = staging.slice(..);
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ready_cb = Arc::clone(&ready);
+        let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            if res.is_ok() {
-                ready_cb.store(true, std::sync::atomic::Ordering::Release);
-            }
+            let _ = tx.send(res);
         });
         device
             .poll(wgpu::PollType::Wait {
@@ -821,11 +818,9 @@ impl GpuAncutiEngine {
                 timeout: None,
             })
             .map_err(|e| ReefShaderError::Message(format!("GPU device poll failed: {e}")))?;
-        if !ready.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ReefShaderError::Message(
-                "Failed to map GPU staging buffer".to_string(),
-            ));
-        }
+        rx.recv()
+            .map_err(|_| ReefShaderError::Message("GPU staging buffer map callback dropped".to_string()))?
+            .map_err(|e| ReefShaderError::Message(format!("Failed to map GPU staging buffer: {e}")))?;
         {
             let data = slice.get_mapped_range().map_err(|e| {
                 ReefShaderError::Message(format!("Failed to get mapped GPU buffer range: {e}"))
