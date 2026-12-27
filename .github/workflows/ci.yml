@@ -73,11 +73,7 @@ jobs:
             libxkbcommon-dev \
             libx11-dev \
             libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            mesa-vulkan-drivers \
-            libvulkan1 \
-            vulkan-tools
-          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+            libxcb-xfixes0-dev
 
       - name: Install system dependencies (Windows)
         if: runner.os == 'Windows'
@@ -118,10 +114,15 @@ jobs:
           workspaces: ReefShader
 
       - name: Check workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --release --workspace --all-targets
 
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Run tests (macOS, including GPU)
+        if: runner.os == 'macOS'
+        run: cargo test --release --workspace
+
+      - name: Run tests (CPU only)
+        if: runner.os != 'macOS'
+        run: cargo test --release --workspace -- --skip gpu_
 
       - name: Build release CLI binary
         run: cargo build --release --bin reefshader
