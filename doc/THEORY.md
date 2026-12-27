@@ -8,19 +8,7 @@ The most obvious problem with dive videos straight out of the camera is the heav
 
 The second problem with shooting underwater is that there is a lot of (often literal) shit floating around in the ocean. This creates a haze effect that is similar to fog on land, where distant objects look less sharp and get elevated base level diffuse brightness (aka look foggy).
 
-While the problems are easy to understand, the correct solution is much less clear, and naive solutions tend to have really bad failure modes.
-
-As a concrete example, the RGB ranges of an image may look like this:
-
-R: [0.05, 0.1]
-
-G: [0.1, 1.0]
-
-B: [0.1, 1.0]
-
-The low end not being at 0.0 is due to the haze, and the high end for red not being at 1.0 is due to red attenuation. This would be a shot where the entire scene is at some distance from the camera.
-
-We have two methods implemented.
+While the problems are easy to understand, the correct solution is much less clear, and naive solutions tend to have really bad failure modes. We have two methods implemented.
 
 ### Solution 1: Histogram Stretching + Dark Channel Prior
 
@@ -42,17 +30,17 @@ It requires some adaptation to work under water, because we will always have ver
 
 TODO: There is also a red channel prior variant where the red channel is inverted. This has not been implemented.
 
-### Solution 2: Acusti Fusion (2018)
+### Solution 2: Ancuti Fusion (2018)
 
-We have also implemented a newer and much more complex algorithm that tries to fix both the red attenuation and the haze in one go. This was introduced by Ancuti et al. 2018 [4].
+We have also implemented a newer and much more complex algorithm that tries to fix both the red attenuation and the haze in one go. This was introduced by Ancuti et al. 2018 [4], so we call it Ancuti Fusion.
 
 This algorithm has multiple stages:
 1. **Compensate red using green.** The idea being that if a pixel has very low red, and the scene has very low red on average (so it's not just this pixel not being red in a scene with plenty of red light), we add some of the green channel value to red. This is a bit counter-intuitive, but I believe this is basically another variant of the grey world assumption (if a pixel has high green, it's also more likely to have high red, since it's more likely to be bright in general). I am a bit skeptical of this reasoning, but empirically it seems to work pretty well.
 2. **Generate two enhanced images.** One that is sharpened, and one with increased contrast (these are configurable in ReefShader). The motivation being that the sharpening helps with counteracting scattering caused by shit in the water, and the increasing contrast helps with dehazing (making shadows darker).
 3. **Generate three(!) heuristic maps to try to determine which version is better for each part of the image.** The first map measures edges and fine texture (detecting regions with complex edges, which would make the sharpened version preferred). The second map measures saliency (which parts of the image stands out). The third map measures saturation.
-4. **Use the three maps to merge the two enhance images.** The three maps tell the algorithm which of the high contrast vs high sharpness images to use for each pixel, and they are blended together using that, with Gaussian/Laplacian pyramid fusion (which, from what I have read, makes the merged image look more natural - I am not familiar with this technique).
+4. **Use the three maps to merge the two enhance images.** The three maps tell the algorithm which of the high contrast vs high sharpness images to use for each pixel, and they are blended together using that, with Laplacian pyramid fusion (Burt and Adelson, 1983[5]) to blend images together in a frequency-aware way, where smooth regions are blended slowly, and edges are blended sharply to prevent ghosting. I've found [this Youtube video](https://www.youtube.com/watch?v=U7qa7i0K9C4) that explains it well.
 
-Empirically, the results seem better than Solution 1 in most cases, but it is much slower, as you would expect from the many steps. On a M5 I get approximately 6 FPS with 4K videos with the GPU implementation.
+Empirically, the results seem better than Solution 1 in most cases, but it is much slower, as you would expect from the many steps. On a M5 I get approximately 15 FPS with 4K videos with our GPU implementation.
 
 I recommend starting with this option unless you have a very slow computer.
 
@@ -80,7 +68,20 @@ We have the camera record motion data, but NOT try to do the stabilisation. In p
 
 [Gyroflow](https://gyroflow.xyz/) is an amazing piece of software that can do all this for us, and ReefShader uses Gyroflow core as a library to perform the lens undistortion and stabilisation.
 
+# Processing Pipeline
+
+1. Frames from FFmpeg decode in 8/10-bit YUV420 (accelerated decode with results in CPU RAM).
+2. Undo chroma-subsampling and convert to RGBA64 (GPU).
+3. Zero-copy transfer to Gyroflow for lens distortion removal and stabilisation (GPU).
+4. Colour conversion to linear (LUT and/or Rec.709 EOTF).
+5. Ancuti Fusion or DCP + histogram (GPU).
+6. Crop and zoom (GPU).
+7. Add overlay (CPU).
+8. Colour conversion to Rec.709 (CPU).
+9. Convert to YUV420 and encode (accelerated encode).
+
 [1] He, K., Sun, J., & Tang, X. (2010). Single image haze removal using dark channel prior. IEEE transactions on pattern analysis and machine intelligence, 33(12), 2341-2353.
 [2] Drews, Paul, et al. "Transmission estimation in underwater single images." Proceedings of the IEEE international conference on computer vision workshops. 2013.
 [3] Drews, Paulo LJ, et al. "Underwater depth estimation and image restoration based on single images." IEEE computer graphics and applications 36.2 (2016): 24-35.
 [4] Ancuti, Codruta O., et al. "Color balance and fusion for underwater image enhancement." IEEE Transactions on image processing 27.1 (2017): 379-393.
+[5] Burt, Peter J., and Edward H. Adelson. "A multiresolution spline with application to image mosaics." ACM Transactions on Graphics (ToG) 2.4 (1983): 217-236.

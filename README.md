@@ -4,7 +4,9 @@
 
 Making action camera dive videos look good is hard. This app makes it easier by automating many of the post-processing steps that are required on underwater videos, that are hard to do with conventional video editors.
 
-Currently MacOS-only, and requires command line build.
+Supports macOS, Windows, and Linux. I can currently only test on macOS. Instructions for other platforms are AI-generated. Let me know if they are wrong!
+
+GPU-accelerated on all platforms supported by [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12).
 
 ![UI Screenshot](doc/images/screenshot.jpg)
 
@@ -12,11 +14,11 @@ Currently MacOS-only, and requires command line build.
 
 Colour correction and haze removal using Acuti Fusion or Underwater Dark Channel Prior + Histogram stretching. See [THEORY.md](doc/THEORY.md) for more details. Acuti Fusion is a very sophisticated colour corrector that gets much better results in tricky shots compared to histogram-stretching methods used by basic colour correcting apps.
 
-## Index-of-Refraction-aware Stabilisation
+## Index-of-Refraction-aware Stabilisation (GyroFlow)
 
 In-camera stabilisation doesn't work very well because water slows down light, and the water-air interface creates distortion that the camera can't account for.
 
-As long as you shoot with in-camera stabilisation off, but still recording motion (how to do this [depends on your camera](https://docs.gyroflow.xyz/app/getting-started/supported-cameras)), we use Gyroflow to perform the correct lens undistortion and stabilisation.
+As long as you shoot with in-camera stabilisation off, but still recording motion (how to do this [depends on your camera](https://docs.gyroflow.xyz/app/getting-started/supported-cameras)), we use GyroFlow to perform the correct lens undistortion and stabilisation.
 
 [THEORY.md](doc/THEORY.md) has more details.
 
@@ -29,9 +31,15 @@ We can overlay dive site names, depth, time, etc (others like deco status can be
 We perform all colour operations in linear colours, which is more physically accurate, and we use 16-bit colours throughout for maximum information preservation.
 
 Currently we support:
-    * Rec.709 (which is what most cameras are supposed to output in "normal" mode)
-    * DJI D-Log M (using [Zeb Gardner's excellent reverse-engineered transfer LUT](https://www.zebgardner.com/photo-and-video-editing/d-log-m-color-management-lut-comparison), included with his permission)
-    * TODO GoPro GP-Log and GP-Log 2 (video contributions welcome so I can test this)
+
+* Rec.709 (which is what most cameras are supposed to output in "normal" mode)
+* DJI D-Log M (using [Zeb Gardner's excellent reverse-engineered transfer LUT](https://www.zebgardner.com/photo-and-video-editing/d-log-m-color-management-lut-comparison), included with his permission)
+
+## Camera Support
+
+There are a two different aspects to camera support. First of all, the camera must be supported by GyroFlow. If your camera is not supported by GyroFlow, get it supported there first. GyroFlow supports almost all popular action cameras.
+
+Secondly, if you are filming with a flat/log profile (which is recommended for maximum colour accuracy after intensive white balancing), the transfer function needs to be known (either as a LUT or as an equation). We currently only support DJI Osmo Action cameras, but the intention is to also support GoPro GP-Log GP-Log 2. Contribution of test clips welcomed (shoot with those colour settings, HyperSmooth off, 1 second clip).
 
 ## Recommended Camera Settings
 
@@ -40,7 +48,7 @@ I personally use and recommend the following:
 * **But** record with motion data. How to do that [depends on your camera](https://docs.gyroflow.xyz/app/getting-started/supported-cameras)
 * Highest resolution to allow for zooming/cropping
 * 50/60 FPS to reduce maximum shutter time. 25/30 FPS will often result in the camera using a long shutter time and more motion blur, which looks weird with stabilisation
-* Use a 10-bit flat/log profile for better colour correction headroom, since underwater videos require extreme colour correction. If it's not DJI, let me know what it is and I can try implementing it, if the log transfer function is documented/known
+* Use a 10-bit flat/log profile for better colour correction headroom, since underwater videos require extreme colour correction. If it's not DJI, let me know what it is and I can try implementing it, assuming the log transfer function is documented/known
 
 Currently only DJI Osmo Action 6 has been extensively tested. Osmo Action 4 and 5 should also work. For GoPros, I should be able to add and test support if someone can send me some footage with motion data and HyperSmooth turned off.
 
@@ -52,14 +60,63 @@ If you are buying a new action camera, I recommend DJI, as they have better low 
 - `crates/reefshader-cli`: Command-line interface (`reefshader`).
 - `crates/reefshader-gui`: Desktop GUI.
 
-## Building (macOS)
+## Building
+
+### Prerequisites (All Platforms)
+
+1. Install the stable [Rust toolchain](https://rustup.rs/).
+2. Clone `ReefShader` and the `wgpu_input` branch of `matthewlai/gyroflow` into sibling directories (currently required by the local `gyroflow-core` path dependency in `Cargo.toml`):
+
+```bash
+git clone https://github.com/matthewlai/ReefShader.git
+git clone -b wgpu_input https://github.com/matthewlai/gyroflow.git
+cd ReefShader
+```
+
+### macOS
 
 Install FFmpeg and `pkg-config` via Homebrew, then build with Cargo:
 
 ```bash
 brew install ffmpeg pkg-config
 cargo build --release --bin reefshader
+cargo build --release --bin reefshader-gui
 ```
+
+### Linux (Ubuntu / Debian)
+
+Install FFmpeg development libraries, Clang (for `bindgen`), and GUI/system dependencies, then build with Cargo:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  pkg-config clang libclang-dev \
+  libavcodec-dev libavformat-dev libavutil-dev \
+  libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev \
+  libssl-dev libdbus-1-dev libfontconfig1-dev \
+  libwayland-dev libxkbcommon-dev libx11-dev \
+  libxcb-shape0-dev libxcb-xfixes0-dev
+
+cargo build --release --bin reefshader
+cargo build --release --bin reefshader-gui
+```
+
+### Windows
+
+1. Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (with the **Desktop development with C++** workload) and [LLVM](https://releases.llvm.org/) (so `C:\Program Files\LLVM\bin\libclang.dll` is available).
+2. Download a **GPL shared** Windows FFmpeg build (e.g. `ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip` from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases)) and extract it to `C:\ffmpeg` (containing `include\`, `lib\`, and `bin\`).
+3. Set the environment variables and build in PowerShell:
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+$env:FFMPEG_DIR = "C:\ffmpeg"
+$env:PATH = "C:\ffmpeg\bin;$env:PATH"
+
+cargo build --release --bin reefshader
+cargo build --release --bin reefshader-gui
+```
+
+Keep `C:\ffmpeg\bin` on your `PATH` (or copy the FFmpeg `.dll` files next to the compiled `.exe`) when running the binaries.
 
 ## Usage (GUI)
 
@@ -77,7 +134,7 @@ Run `cargo run --bin reefshader -- --help` for all options.
 
 ## Acknowledgements
 
-1. Gyroflow is doing all the hard work with lens correction and stabilisation.
+1. [GyroFlow](https://gyroflow.xyz/) is doing all the hard work with lens correction and stabilisation.
 2. Cross-platform GPU support is based on [wgpu](https://github.com/gfx-rs/wgpu).
 
 ## Contributing
