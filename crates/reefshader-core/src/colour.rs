@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::crop::CropRect;
 use crate::error::{ReefShaderError, Result};
-use crate::gpu::GpuContext;
+use crate::gpu::{GpuAdapterInfo, GpuContext};
 use crate::lut::Lut3D;
 use crate::resize_gpu::GpuResizeEngine;
 use crate::yuv_gpu::GpuYuvEngine;
@@ -221,6 +221,10 @@ impl ColourPipeline {
 
     pub fn backend(&self) -> ColourBackend {
         ColourBackend::Wgpu
+    }
+
+    pub fn gpu_info(&self) -> GpuAdapterInfo {
+        self.engine.ctx.adapter_info()
     }
 
     pub fn reset_temporal_state(&mut self) {

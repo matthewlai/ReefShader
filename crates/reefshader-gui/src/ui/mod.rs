@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
-use reefshader_core::colour::ColourBackend;
+use reefshader_core::gpu::GpuAdapterInfo;
 use reefshader_core::config::{FixedColourNorm, ProcessingConfig};
 use reefshader_core::overlay::available_overlay_fonts;
 use reefshader_core::preview::PreviewFrame;
@@ -51,7 +51,7 @@ pub struct ReefShaderApp {
     split_position: f32,
 
     metadata: Option<VideoMetadata>,
-    colour_backend: Option<ColourBackend>,
+    gpu_info: Option<GpuAdapterInfo>,
     lens_profile_name: Option<String>,
     processed_tex: Option<TextureHandle>,
     original_tex: Option<TextureHandle>,
@@ -162,7 +162,7 @@ impl ReefShaderApp {
             preview_mode: persisted.preview_mode,
             split_position: persisted.split_position.clamp(0.02, 0.98),
             metadata: None,
-            colour_backend: None,
+            gpu_info: None,
             lens_profile_name: None,
             processed_tex: None,
             original_tex: None,
@@ -514,10 +514,10 @@ impl ReefShaderApp {
             match evt {
                 WorkerEvent::VideoLoaded {
                     metadata,
-                    colour_backend,
+                    gpu_info,
                 } => {
                     self.metadata = Some(metadata);
-                    self.colour_backend = Some(colour_backend);
+                    self.gpu_info = Some(gpu_info);
                 }
                 WorkerEvent::FrameReady(frame) => {
                     self.frame_in_flight = false;
@@ -868,7 +868,7 @@ impl eframe::App for ReefShaderApp {
                     &mut self.files,
                     self.active_index,
                     self.metadata.as_ref(),
-                    self.colour_backend,
+                    self.gpu_info.as_ref(),
                     self.lens_profile_name.as_deref(),
                     is_exporting,
                 )

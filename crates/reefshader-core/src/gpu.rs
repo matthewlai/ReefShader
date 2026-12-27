@@ -1,5 +1,23 @@
 use crate::error::{ReefShaderError, Result};
 
+/// Human-readable description of the active `wgpu` adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub is_software_fallback: bool,
+}
+
+impl GpuAdapterInfo {
+    pub fn display_label(&self) -> String {
+        if self.is_software_fallback {
+            format!("{} ({}, Software Fallback)", self.name, self.backend)
+        } else {
+            format!("{} ({})", self.name, self.backend)
+        }
+    }
+}
+
 /// Shared wgpu GPU context used by ReefShader's color-correction compute shaders
 /// (and later shared directly with egui).
 pub struct GpuContext {
@@ -7,6 +25,7 @@ pub struct GpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub is_software_fallback: bool,
 }
 
 impl GpuContext {
@@ -14,9 +33,19 @@ impl GpuContext {
         pollster::block_on(Self::new_async())
     }
 
+    pub fn adapter_info(&self) -> GpuAdapterInfo {
+        let info = self.adapter.get_info();
+        GpuAdapterInfo {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            is_software_fallback: self.is_software_fallback
+                || info.device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+
     pub async fn new_async() -> Result<Self> {
         let instance = wgpu::Instance::default();
-        let adapter = match instance
+        let (adapter, used_fallback) = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
@@ -24,21 +53,23 @@ impl GpuContext {
             })
             .await
         {
-            Ok(a) => a,
+            Ok(a) => (a, false),
             Err(_) => {
                 log::warn!("No hardware wgpu adapter found; falling back to software adapter");
-                instance
+                let a = instance
                     .request_adapter(&wgpu::RequestAdapterOptions {
                         power_preference: wgpu::PowerPreference::HighPerformance,
                         force_fallback_adapter: true,
                         ..Default::default()
                     })
                     .await
-                    .map_err(|_| ReefShaderError::NoGpuAdapter)?
+                    .map_err(|_| ReefShaderError::NoGpuAdapter)?;
+                (a, true)
             }
         };
 
         let info = adapter.get_info();
+        let is_software_fallback = used_fallback || info.device_type == wgpu::DeviceType::Cpu;
         log::info!(
             "Using wgpu adapter: {} ({:?}, {:?})",
             info.name,
@@ -70,6 +101,7 @@ impl GpuContext {
             adapter,
             device,
             queue,
+            is_software_fallback,
         })
     }
 }

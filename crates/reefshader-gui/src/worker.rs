@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
-use reefshader_core::colour::{ColourBackend, ColourPipeline};
+use reefshader_core::colour::ColourPipeline;
+use reefshader_core::gpu::GpuAdapterInfo;
 use reefshader_core::config::{DiveOverlayConfig, FixedColourNorm, ProcessingConfig};
 use reefshader_core::error::ReefShaderError;
 use reefshader_core::overlay::{DiveLog, check_dive_match_with_log};
@@ -73,7 +74,7 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     VideoLoaded {
         metadata: VideoMetadata,
-        colour_backend: ColourBackend,
+        gpu_info: GpuAdapterInfo,
     },
     FrameReady(PreviewFrame),
     FrameAnalyzed(FixedColourNorm),
@@ -250,13 +251,13 @@ fn handle_command(
                     let metadata = new_session.metadata().clone();
                     match ensure_pipeline(pipeline_slot) {
                         Ok(pipeline) => {
-                            let colour_backend = pipeline.backend();
+                            let gpu_info = pipeline.gpu_info();
                             send_event(
                                 evt_tx,
                                 ctx,
                                 WorkerEvent::VideoLoaded {
                                     metadata,
-                                    colour_backend,
+                                    gpu_info,
                                 },
                             );
                             match new_session.render_current_frame(

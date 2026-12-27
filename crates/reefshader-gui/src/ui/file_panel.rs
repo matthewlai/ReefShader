@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use egui::{Color32, RichText, Ui};
-use reefshader_core::colour::ColourBackend;
+use reefshader_core::gpu::GpuAdapterInfo;
 use reefshader_core::video::VideoMetadata;
 
 use crate::state::{
@@ -23,7 +23,7 @@ pub fn show_file_panel(
     files: &mut [FileEntry],
     active_index: Option<usize>,
     metadata: Option<&VideoMetadata>,
-    colour_backend: Option<ColourBackend>,
+    gpu_info: Option<&GpuAdapterInfo>,
     lens_profile_name: Option<&str>,
     is_exporting: bool,
 ) -> FilePanelActions {
@@ -69,9 +69,17 @@ pub fn show_file_panel(
                         ui.label(&meta.decoder_name);
                         ui.end_row();
 
-                        if let Some(backend) = colour_backend {
-                            ui.label(RichText::new("Colour").weak());
-                            ui.label(backend.name());
+                        if let Some(gpu) = gpu_info {
+                            ui.label(RichText::new("GPU").weak());
+                            let text = if gpu.is_software_fallback {
+                                RichText::new(gpu.display_label())
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(235, 85, 85))
+                            } else {
+                                RichText::new(gpu.display_label()).small()
+                            };
+                            ui.add(egui::Label::new(text).wrap());
                             ui.end_row();
                         }
 
