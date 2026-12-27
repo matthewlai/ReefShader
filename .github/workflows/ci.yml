@@ -73,7 +73,8 @@ jobs:
             libxkbcommon-dev \
             libx11-dev \
             libxcb-shape0-dev \
-            libxcb-xfixes0-dev
+            libxcb-xfixes0-dev \
+            mesa-vulkan-drivers
 
       - name: Install system dependencies (Windows)
         if: runner.os == 'Windows'
@@ -116,13 +117,10 @@ jobs:
       - name: Check workspace
         run: cargo check --release --workspace --all-targets
 
-      - name: Run tests (macOS, including GPU)
-        if: runner.os == 'macOS'
-        run: cargo test --release --workspace
-
-      - name: Run tests (CPU only)
-        if: runner.os != 'macOS'
-        run: cargo test --release --workspace -- --skip gpu_
+      - name: Run tests
+        run: |
+          cargo test --release --workspace
+          cargo test --release -p reefshader-core --lib colour::tests -- --ignored
 
       - name: Build release CLI binary
         run: cargo build --release --bin reefshader

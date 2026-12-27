@@ -16,13 +16,27 @@ impl GpuContext {
 
     pub async fn new_async() -> Result<Self> {
         let instance = wgpu::Instance::default();
-        let adapter = instance
+        let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
                 ..Default::default()
             })
             .await
-            .map_err(|_| ReefShaderError::NoGpuAdapter)?;
+        {
+            Ok(a) => a,
+            Err(_) => {
+                log::warn!("No hardware wgpu adapter found; falling back to software adapter");
+                instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        force_fallback_adapter: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|_| ReefShaderError::NoGpuAdapter)?
+            }
+        };
 
         let info = adapter.get_info();
         log::info!(

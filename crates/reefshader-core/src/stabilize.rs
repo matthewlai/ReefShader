@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Once};
 
 use gyroflow_core::StabilizationManager;
@@ -13,7 +13,6 @@ use crate::config::GyroflowConfig;
 use crate::error::{ReefShaderError, Result};
 
 static GYROFLOW_GPU_INIT: Once = Once::new();
-static GYROFLOW_GPU_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Wrapper around `gyroflow_core::StabilizationManager` configured for underwater refraction
 /// and full 16-bit (`RGBA16`) per-frame stabilization.
@@ -28,15 +27,12 @@ impl Stabilizer {
             GYROFLOW_GPU_INIT.call_once(|| {
                 if let Some((api, device)) = gyroflow_core::gpu::initialize_contexts() {
                     log::info!("Initialized Gyroflow GPU backend: {api} ({device})");
-                    GYROFLOW_GPU_AVAILABLE.store(true, Ordering::SeqCst);
+                } else {
+                    log::warn!(
+                        "No standalone Gyroflow hardware GPU adapter found; WgpuTexture calls will use ReefShader's wgpu device"
+                    );
                 }
             });
-            if !GYROFLOW_GPU_AVAILABLE.load(Ordering::SeqCst) {
-                return Err(ReefShaderError::Message(
-                    "Failed to initialize Gyroflow GPU backend; pass --cpu to run on CPU"
-                        .to_string(),
-                ));
-            }
         }
 
         let manager = StabilizationManager::default();
