@@ -498,47 +498,6 @@ pub fn available_encoders() -> Vec<EncoderInfo> {
 }
 
 #[cfg(feature = "ffmpeg")]
-pub(crate) fn configure_sws_bt709(
-    scaler: &mut ffmpeg_next::software::scaling::Context,
-    src_full_range: bool,
-    dst_full_range: bool,
-) {
-    unsafe {
-        let coeffs = ffmpeg_next::ffi::sws_getCoefficients(ffmpeg_next::ffi::SWS_CS_ITU709);
-        ffmpeg_next::ffi::sws_setColorspaceDetails(
-            scaler.as_mut_ptr(),
-            coeffs,
-            i32::from(src_full_range),
-            coeffs,
-            i32::from(dst_full_range),
-            0,
-            1 << 16,
-            1 << 16,
-        );
-    }
-}
-
-#[cfg(feature = "ffmpeg")]
-pub(crate) fn copy_frame_to_rgba16_buf(
-    frame: &ffmpeg_next::frame::Video,
-    width: u32,
-    height: u32,
-    dst: &mut Vec<u16>,
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let row_u16s = w * 4;
-    dst.resize(h * row_u16s, 0);
-    let stride = frame.stride(0);
-    let src_bytes = frame.data(0);
-    for y in 0..h {
-        let src_row = &src_bytes[y * stride..y * stride + row_u16s * 2];
-        let dst_row = &mut dst[y * row_u16s..(y + 1) * row_u16s];
-        bytemuck::cast_slice_mut(dst_row).copy_from_slice(src_row);
-    }
-}
-
-#[cfg(feature = "ffmpeg")]
 pub(crate) fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
@@ -620,7 +579,7 @@ pub fn transcode_video_with_progress(
     cancel: Option<&AtomicBool>,
     mut on_progress: Option<&mut dyn FnMut(TranscodeProgress)>,
 ) -> Result<ProcessSummary> {
-    use ffmpeg_next::{Packet, Rational, Rescale, codec, encoder, format, frame, media, picture, software::scaling};
+    use ffmpeg_next::{Packet, Rational, Rescale, codec, encoder, format, frame, media, picture};
 
     let start = Instant::now();
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -753,11 +712,7 @@ pub fn transcode_video_with_progress(
     }
     let out_video_tb = ost_time_bases[out_video_idx];
 
-    let mut to_rgba_scaler: Option<scaling::Context> = None;
-    let mut to_rgba_src: Option<(ffmpeg_next::format::Pixel, u32, u32)> = None;
-
     let mut decoded = frame::Video::empty();
-    let mut src_rgba_frame: Option<frame::Video> = None;
     let mut yuv_frame = frame::Video::new(encoder.format(), out_w, out_h);
     yuv_frame.set_color_space(ffmpeg_next::color::Space::BT709);
     yuv_frame.set_color_range(ffmpeg_next::color::Range::MPEG);
@@ -922,30 +877,9 @@ pub fn transcode_video_with_progress(
             if !handled_on_gpu {
                 let t_sws_in = Instant::now();
                 if !crate::yuv::yuv_frame_to_rgba16(&decoded, &mut src_rgba_buf) {
-                    if to_rgba_src != Some((src_fmt, src_w, src_h)) {
-                        let mut scaler = scaling::Context::get(
-                            src_fmt,
-                            src_w,
-                            src_h,
-                            ffmpeg_next::format::Pixel::RGBA64LE,
-                            src_w,
-                            src_h,
-                            scaling::Flags::BILINEAR,
-                        )?;
-                        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-                        configure_sws_bt709(&mut scaler, src_full, true);
-                        to_rgba_scaler = Some(scaler);
-                        src_rgba_frame =
-                            Some(frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h));
-                        to_rgba_src = Some((src_fmt, src_w, src_h));
-                    }
-
-                    let src_frame = src_rgba_frame.as_mut().unwrap();
-                    to_rgba_scaler
-                        .as_mut()
-                        .unwrap()
-                        .run(&decoded, src_frame)?;
-                    copy_frame_to_rgba16_buf(src_frame, src_w, src_h, &mut src_rgba_buf);
+                    return Err(ReefShaderError::Message(format!(
+                        "Unsupported input pixel format {src_fmt:?} ({src_w}x{src_h}); expected 4:2:0 YUV (YUV420P, YUV420P10LE, NV12, or P010LE)"
+                    )));
                 }
                 if do_prof {
                     prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;

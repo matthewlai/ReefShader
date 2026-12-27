@@ -152,9 +152,7 @@ pub struct PreviewSession {
     decoded_frame: ffmpeg_next::frame::Video,
     sw_frame: ffmpeg_next::frame::Video,
     target_preview_size: (u32, u32),
-    to_rgba_scaler: Option<ffmpeg_next::software::scaling::Context>,
-    to_rgba_key: Option<(ffmpeg_next::format::Pixel, u32, u32, u32, u32)>,
-    src_rgba_frame: Option<ffmpeg_next::frame::Video>,
+    full_rgba_scratch: Vec<u16>,
     cached_frame: Option<CachedRawFrame>,
     stabilizer: Option<CachedStabilizer>,
     dive_log_cache: Option<CachedDiveLog>,
@@ -212,9 +210,7 @@ impl PreviewSession {
             decoded_frame: frame::Video::empty(),
             sw_frame: frame::Video::empty(),
             target_preview_size: (1280, 720),
-            to_rgba_scaler: None,
-            to_rgba_key: None,
-            src_rgba_frame: None,
+            full_rgba_scratch: Vec::new(),
             cached_frame: None,
             stabilizer: None,
             dive_log_cache: None,
@@ -253,7 +249,7 @@ impl PreviewSession {
     /// Decodes the next video frame and updates the internal cached raw frame.
     /// Returns `Ok(true)` if a frame was decoded, or `Ok(false)` at EOF.
     pub fn decode_next_frame(&mut self) -> Result<bool> {
-        use ffmpeg_next::{Packet, Rational, Rescale, frame, software::scaling};
+        use ffmpeg_next::{Packet, Rational, Rescale, frame};
 
         loop {
             if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
@@ -264,7 +260,7 @@ impl PreviewSession {
                     ))
                 })?;
 
-                let frame_to_scale: &frame::Video =
+                let frame_to_convert: &frame::Video =
                     if self.decoded_frame.format() == ffmpeg_next::format::Pixel::VIDEOTOOLBOX {
                         unsafe {
                             ffmpeg_next::ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
@@ -277,14 +273,16 @@ impl PreviewSession {
                                 return Err(ReefShaderError::Ffmpeg(ffmpeg_next::Error::from(ret)));
                             }
                         }
+                        self.sw_frame
+                            .set_color_range(self.decoded_frame.color_range());
                         &self.sw_frame
                     } else {
                         &self.decoded_frame
                     };
 
-                let src_fmt = frame_to_scale.format();
-                let src_w = frame_to_scale.width();
-                let src_h = frame_to_scale.height();
+                let src_fmt = frame_to_convert.format();
+                let src_w = frame_to_convert.width();
+                let src_h = frame_to_convert.height();
 
                 let (dst_w, dst_h) = compute_preview_dimensions(
                     src_w,
@@ -292,46 +290,38 @@ impl PreviewSession {
                     self.target_preview_size.0,
                     self.target_preview_size.1,
                 );
-                let key = (src_fmt, src_w, src_h, dst_w, dst_h);
-                if self.to_rgba_key != Some(key) {
-                    let flags = if dst_w < src_w || dst_h < src_h {
-                        scaling::Flags::AREA
-                    } else {
-                        scaling::Flags::BILINEAR
-                    };
-                    let mut scaler = scaling::Context::get(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        ffmpeg_next::format::Pixel::RGBA64LE,
-                        dst_w,
-                        dst_h,
-                        flags,
-                    )?;
-                    let src_full =
-                        self.decoded_frame.color_range() == ffmpeg_next::color::Range::JPEG;
-                    crate::video::configure_sws_bt709(&mut scaler, src_full, true);
-                    self.to_rgba_scaler = Some(scaler);
-                    self.src_rgba_frame = Some(frame::Video::new(
-                        ffmpeg_next::format::Pixel::RGBA64LE,
-                        dst_w,
-                        dst_h,
-                    ));
-                    self.to_rgba_key = Some(key);
-                }
-
-                let rgba_frame = self.src_rgba_frame.as_mut().unwrap();
-                self.to_rgba_scaler
-                    .as_mut()
-                    .unwrap()
-                    .run(frame_to_scale, rgba_frame)?;
 
                 let mut rgba16 = self
                     .cached_frame
                     .take()
                     .map(|c| c.rgba16)
                     .unwrap_or_default();
-                crate::video::copy_frame_to_rgba16_buf(rgba_frame, dst_w, dst_h, &mut rgba16);
+
+                if dst_w == src_w && dst_h == src_h {
+                    if !crate::yuv::yuv_frame_to_rgba16(frame_to_convert, &mut rgba16) {
+                        return Err(ReefShaderError::Message(format!(
+                            "Unsupported preview pixel format {src_fmt:?} ({src_w}x{src_h}); expected 4:2:0 YUV"
+                        )));
+                    }
+                } else {
+                    if !crate::yuv::yuv_frame_to_rgba16(
+                        frame_to_convert,
+                        &mut self.full_rgba_scratch,
+                    ) {
+                        return Err(ReefShaderError::Message(format!(
+                            "Unsupported preview pixel format {src_fmt:?} ({src_w}x{src_h}); expected 4:2:0 YUV"
+                        )));
+                    }
+                    crop_and_resize_rgba16(
+                        &self.full_rgba_scratch,
+                        src_w,
+                        src_h,
+                        CropRect::FULL,
+                        &mut rgba16,
+                        dst_w,
+                        dst_h,
+                    )?;
+                }
 
                 let us = src_ts.rescale(self.video_time_base, Rational(1, 1_000_000));
                 let rel_us = (us - self.first_pts_us).max(0);
@@ -658,7 +648,7 @@ pub fn export_snapshot_jpeg(
     use std::fs::File;
     use std::io::BufWriter;
 
-    use ffmpeg_next::{Packet, Rational, Rescale, codec, format, frame, media, software::scaling};
+    use ffmpeg_next::{Packet, Rational, Rescale, codec, format, frame, media};
 
     let meta = probe_video(input)?;
     pipeline.set_detected_colour_profile(Some(meta.detected_colour_profile));
@@ -750,22 +740,12 @@ pub fn export_snapshot_jpeg(
     pipeline.reset_temporal_state();
 
     {
-        let mut to_src_rgba = scaling::Context::get(
-            src_fmt,
-            src_w,
-            src_h,
-            ffmpeg_next::format::Pixel::RGBA64LE,
-            src_w,
-            src_h,
-            scaling::Flags::BILINEAR,
-        )?;
-        let src_full = decoded.color_range() == ffmpeg_next::color::Range::JPEG;
-        crate::video::configure_sws_bt709(&mut to_src_rgba, src_full, true);
-        let mut src_rgba_frame =
-            frame::Video::new(ffmpeg_next::format::Pixel::RGBA64LE, src_w, src_h);
-        to_src_rgba.run(&decoded, &mut src_rgba_frame)?;
         let mut src_rgba_buf = Vec::new();
-        crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
+        if !crate::yuv::yuv_frame_to_rgba16(&decoded, &mut src_rgba_buf) {
+            return Err(ReefShaderError::Message(format!(
+                "Unsupported snapshot pixel format {src_fmt:?} ({src_w}x{src_h}); expected 4:2:0 YUV"
+            )));
+        }
 
         if config.gyroflow.enabled {
             let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
