@@ -277,80 +277,7 @@ impl ColourPipeline {
         height: u32,
         config: &ProcessingConfig,
     ) -> Result<()> {
-        let expected_len = (width as usize) * (height as usize) * 4;
-        if pixels.len() != expected_len {
-            return Err(ReefShaderError::Message(format!(
-                "Pixel buffer length mismatch: got {}, expected {} ({}x{} RGBA16)",
-                pixels.len(),
-                expected_len,
-                width,
-                height
-            )));
-        }
-        if width == 0 || height == 0 {
-            return Err(ReefShaderError::Message(format!(
-                "Invalid image dimensions for colour processing: {width}x{height}"
-            )));
-        }
-
-        let mapping = config
-            .lut
-            .resolve_mapping(self.detected_colour_profile)
-            .map_err(ReefShaderError::Message)?;
-        let active_lut: Option<(&LutSource, &Lut3D)> = match mapping {
-            LinearMapping::Rec709Linearize => None,
-            LinearMapping::LutThenRec709Linearize(source) => {
-                let needs_load = self
-                    .lut_cache
-                    .as_ref()
-                    .is_none_or(|(cached_src, _)| cached_src != &source);
-                if needs_load {
-                    let lut = Lut3D::load_source(&source)?;
-                    self.lut_cache = Some((source, lut));
-                }
-                self.lut_cache.as_ref().map(|(s, l)| (s, l))
-            }
-        };
-
-        if config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti {
-            return match &mut self.backend {
-                PipelineBackend::Gpu(engine) => engine.process_rgba16_ancuti_inplace(
-                    pixels,
-                    width,
-                    height,
-                    config,
-                    active_lut,
-                    &mut self.state,
-                ),
-                PipelineBackend::Cpu => process_rgba16_ancuti(
-                    pixels,
-                    width,
-                    height,
-                    config,
-                    active_lut.map(|(_, l)| l),
-                    &mut self.state,
-                ),
-            };
-        }
-
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => engine.process_rgba16_inplace(
-                pixels,
-                width,
-                height,
-                config,
-                active_lut,
-                &mut self.state,
-            ),
-            PipelineBackend::Cpu => process_rgba16_cpu(
-                pixels,
-                width,
-                height,
-                config,
-                active_lut.map(|(_, l)| l),
-                &mut self.state,
-            ),
-        }
+        self.process_impl(PixelIo::InPlace(pixels), width, height, None, config)
     }
 
     /// Ensures the GPU input `Rgba16Uint` texture is allocated for `(width, height)` and returns
@@ -452,8 +379,9 @@ impl ColourPipeline {
     }
 
     /// Processes a full-resolution `RGBA16` frame that is already resident in this pipeline's
-    /// GPU input buffer (populated via [`Self::gpu_input_target`]) through colour correction
-    /// and antialiased Catmull-Rom crop/resize into `dst`.
+    /// GPU input texture (populated via [`Self::gpu_input_target`], [`Self::upload_yuv_for_stabilizer`],
+    /// or [`Self::upload_yuv_to_gpu_input`]) through colour correction and antialiased Catmull-Rom
+    /// crop/resize into `dst`.
     #[allow(clippy::too_many_arguments)]
     pub fn process_gpu_input_and_crop_rgba16(
         &mut self,
@@ -465,88 +393,8 @@ impl ColourPipeline {
         dst_h: u32,
         config: &ProcessingConfig,
     ) -> Result<()> {
-        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-            return Err(ReefShaderError::Message(format!(
-                "Invalid image dimensions for GPU colour/crop processing: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
-            )));
-        }
-        if !crop.x0.is_finite()
-            || !crop.y0.is_finite()
-            || !crop.width.is_finite()
-            || !crop.height.is_finite()
-            || crop.width <= 0.0
-            || crop.height <= 0.0
-        {
-            return Err(ReefShaderError::Message(format!(
-                "Invalid crop rectangle: {crop:?}"
-            )));
-        }
-
-        let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
-        dst.resize(dst_len, 0);
-
-        let needs_resize = !crop.is_identity() || src_w != dst_w || src_h != dst_h;
-        let resize_target = needs_resize.then_some((crop, dst_w, dst_h));
-
-        let mapping = config
-            .lut
-            .resolve_mapping(self.detected_colour_profile)
-            .map_err(ReefShaderError::Message)?;
-        let active_lut: Option<(&LutSource, &Lut3D)> = match mapping {
-            LinearMapping::Rec709Linearize => None,
-            LinearMapping::LutThenRec709Linearize(source) => {
-                let needs_load = self
-                    .lut_cache
-                    .as_ref()
-                    .is_none_or(|(cached_src, _)| cached_src != &source);
-                if needs_load {
-                    let lut = Lut3D::load_source(&source)?;
-                    self.lut_cache = Some((source, lut));
-                }
-                self.lut_cache.as_ref().map(|(s, l)| (s, l))
-            }
-        };
-
-        let is_ancuti =
-            config.colour_norm.enabled && config.colour_norm.method == ColourNormMethod::Ancuti;
-
-        match &mut self.backend {
-            PipelineBackend::Gpu(engine) => {
-                let matches = engine
-                    .buffers
-                    .as_ref()
-                    .is_some_and(|b| b.width == src_w && b.height == src_h);
-                if !matches {
-                    return Err(ReefShaderError::Message(format!(
-                        "GPU input buffer was not prepared for {src_w}x{src_h}; call gpu_input_target() first"
-                    )));
-                }
-                if is_ancuti {
-                    engine.process_rgba16_ancuti_io(
-                        PixelIo::GpuInput(dst),
-                        src_w,
-                        src_h,
-                        resize_target,
-                        config,
-                        active_lut,
-                        &mut self.state,
-                    )
-                } else {
-                    engine.process_rgba16_inner(
-                        PixelIo::GpuInput(dst),
-                        src_w,
-                        src_h,
-                        resize_target,
-                        config,
-                        active_lut,
-                        &mut self.state,
-                    )
-                }
-            }
-            PipelineBackend::Cpu => Err(ReefShaderError::Message(
-                "process_gpu_input_and_crop_rgba16 called on CPU colour pipeline".to_string(),
-            )),
-        }
+        let resize_target = Self::prepare_crop_dst(src_w, src_h, crop, dst, dst_w, dst_h)?;
+        self.process_impl(PixelIo::GpuInput(dst), src_w, src_h, resize_target, config)
     }
 
     /// Processes a full-resolution `RGBA16` frame (`src`, `src_w × src_h`) through colour
@@ -568,16 +416,24 @@ impl ColourPipeline {
         dst_h: u32,
         config: &ProcessingConfig,
     ) -> Result<()> {
-        let expected_src = (src_w as usize) * (src_h as usize) * 4;
-        if src.len() != expected_src {
-            return Err(ReefShaderError::Message(format!(
-                "Pixel buffer length mismatch: got {}, expected {} ({}x{} RGBA16)",
-                src.len(),
-                expected_src,
-                src_w,
-                src_h
-            )));
-        }
+        let resize_target = Self::prepare_crop_dst(src_w, src_h, crop, dst, dst_w, dst_h)?;
+        self.process_impl(
+            PixelIo::Separate(src, dst),
+            src_w,
+            src_h,
+            resize_target,
+            config,
+        )
+    }
+
+    fn prepare_crop_dst(
+        src_w: u32,
+        src_h: u32,
+        crop: CropRect,
+        dst: &mut Vec<u16>,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Option<(CropRect, u32, u32)>> {
         if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
             return Err(ReefShaderError::Message(format!(
                 "Invalid image dimensions for colour/crop processing: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
@@ -594,12 +450,34 @@ impl ColourPipeline {
                 "Invalid crop rectangle: {crop:?}"
             )));
         }
-
-        let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
-        dst.resize(dst_len, 0);
-
+        dst.resize((dst_w as usize) * (dst_h as usize) * 4, 0);
         let needs_resize = !crop.is_identity() || src_w != dst_w || src_h != dst_h;
-        let resize_target = needs_resize.then_some((crop, dst_w, dst_h));
+        Ok(needs_resize.then_some((crop, dst_w, dst_h)))
+    }
+
+    fn process_impl(
+        &mut self,
+        io: PixelIo<'_>,
+        src_w: u32,
+        src_h: u32,
+        resize_target: Option<(CropRect, u32, u32)>,
+        config: &ProcessingConfig,
+    ) -> Result<()> {
+        if src_w == 0 || src_h == 0 {
+            return Err(ReefShaderError::Message(format!(
+                "Invalid image dimensions for colour processing: {src_w}x{src_h}"
+            )));
+        }
+        let expected_src = (src_w as usize) * (src_h as usize) * 4;
+        if let Some(src) = io.src() {
+            if src.len() != expected_src {
+                return Err(ReefShaderError::Message(format!(
+                    "Pixel buffer length mismatch: got {}, expected {} ({src_w}x{src_h} RGBA16)",
+                    src.len(),
+                    expected_src,
+                )));
+            }
+        }
 
         let mapping = config
             .lut
@@ -625,10 +503,20 @@ impl ColourPipeline {
 
         match &mut self.backend {
             PipelineBackend::Gpu(engine) => {
+                if matches!(io, PixelIo::GpuInput(_)) {
+                    let matches = engine
+                        .buffers
+                        .as_ref()
+                        .is_some_and(|b| b.width == src_w && b.height == src_h);
+                    if !matches {
+                        return Err(ReefShaderError::Message(format!(
+                            "GPU input texture was not prepared for {src_w}x{src_h}; call gpu_input_target() first"
+                        )));
+                    }
+                }
                 if is_ancuti {
-                    engine.process_rgba16_ancuti(
-                        src,
-                        dst,
+                    engine.process_rgba16_ancuti_io(
+                        io,
                         src_w,
                         src_h,
                         resize_target,
@@ -637,9 +525,8 @@ impl ColourPipeline {
                         &mut self.state,
                     )
                 } else {
-                    engine.process_rgba16(
-                        src,
-                        dst,
+                    engine.process_rgba16_inner(
+                        io,
                         src_w,
                         src_h,
                         resize_target,
@@ -650,49 +537,42 @@ impl ColourPipeline {
                 }
             }
             PipelineBackend::Cpu => {
-                if !needs_resize {
-                    dst.copy_from_slice(src);
+                let lut = active_lut.map(|(_, l)| l);
+                let run_cpu = |buf: &mut [u16], state: &mut ColourState| -> Result<()> {
                     if is_ancuti {
-                        process_rgba16_ancuti(
-                            dst,
-                            src_w,
-                            src_h,
-                            config,
-                            active_lut.map(|(_, l)| l),
-                            &mut self.state,
-                        )
+                        process_rgba16_ancuti(buf, src_w, src_h, config, lut, state)
                     } else {
-                        process_rgba16_cpu(
-                            dst,
-                            src_w,
-                            src_h,
-                            config,
-                            active_lut.map(|(_, l)| l),
-                            &mut self.state,
-                        )
+                        process_rgba16_cpu(buf, src_w, src_h, config, lut, state)
                     }
-                } else {
-                    let mut full = src.to_vec();
-                    if is_ancuti {
-                        process_rgba16_ancuti(
-                            &mut full,
-                            src_w,
-                            src_h,
-                            config,
-                            active_lut.map(|(_, l)| l),
-                            &mut self.state,
-                        )?;
-                    } else {
-                        process_rgba16_cpu(
-                            &mut full,
-                            src_w,
-                            src_h,
-                            config,
-                            active_lut.map(|(_, l)| l),
-                            &mut self.state,
-                        )?;
-                    }
-                    crop_and_resize_rgba16(&full, src_w, src_h, crop, dst, dst_w, dst_h)
+                };
+                match io {
+                    PixelIo::GpuInput(_) => Err(ReefShaderError::Message(
+                        "process_gpu_input_and_crop_rgba16 called on CPU colour pipeline"
+                            .to_string(),
+                    )),
+                    PixelIo::InPlace(buf) => run_cpu(buf, &mut self.state),
+                    PixelIo::Separate(src, dst) => match resize_target {
+                        None => {
+                            dst.copy_from_slice(src);
+                            run_cpu(dst, &mut self.state)
+                        }
+                        Some((crop, dst_w, dst_h)) => {
+                            let mut full = src.to_vec();
+                            run_cpu(&mut full, &mut self.state)?;
+                            let mut resized = Vec::new();
+                            crop_and_resize_rgba16(
+                                &full,
+                                src_w,
+                                src_h,
+                                crop,
+                                &mut resized,
+                                dst_w,
+                                dst_h,
+                            )?;
+                            dst.copy_from_slice(&resized);
+                            Ok(())
+                        }
+                    },
                 }
             }
         }
@@ -1332,41 +1212,6 @@ impl GpuColourEngine {
         })
     }
 
-    fn process_rgba16_ancuti_inplace(
-        &mut self,
-        pixels: &mut [u16],
-        width: u32,
-        height: u32,
-        config: &ProcessingConfig,
-        active_lut: Option<(&LutSource, &Lut3D)>,
-        state: &mut ColourState,
-    ) -> Result<()> {
-        self.process_rgba16_ancuti_io(PixelIo::InPlace(pixels), width, height, None, config, active_lut, state)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_rgba16_ancuti(
-        &mut self,
-        src_pixels: &[u16],
-        dst_pixels: &mut [u16],
-        width: u32,
-        height: u32,
-        resize_target: Option<(CropRect, u32, u32)>,
-        config: &ProcessingConfig,
-        active_lut: Option<(&LutSource, &Lut3D)>,
-        state: &mut ColourState,
-    ) -> Result<()> {
-        self.process_rgba16_ancuti_io(
-            PixelIo::Separate(src_pixels, dst_pixels),
-            width,
-            height,
-            resize_target,
-            config,
-            active_lut,
-            state,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn process_rgba16_ancuti_io(
         &mut self,
@@ -1621,41 +1466,6 @@ impl GpuColourEngine {
 
     fn read_buffer<T: Pod>(&self, staging: &wgpu::Buffer, dst: &mut [T]) -> Result<()> {
         Self::read_buffer_device(&self.ctx.device, staging, dst)
-    }
-
-    fn process_rgba16_inplace(
-        &mut self,
-        pixels: &mut [u16],
-        width: u32,
-        height: u32,
-        config: &ProcessingConfig,
-        active_lut: Option<(&LutSource, &Lut3D)>,
-        state: &mut ColourState,
-    ) -> Result<()> {
-        self.process_rgba16_inner(PixelIo::InPlace(pixels), width, height, None, config, active_lut, state)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_rgba16(
-        &mut self,
-        src_pixels: &[u16],
-        dst_pixels: &mut [u16],
-        width: u32,
-        height: u32,
-        resize_target: Option<(CropRect, u32, u32)>,
-        config: &ProcessingConfig,
-        active_lut: Option<(&LutSource, &Lut3D)>,
-        state: &mut ColourState,
-    ) -> Result<()> {
-        self.process_rgba16_inner(
-            PixelIo::Separate(src_pixels, dst_pixels),
-            width,
-            height,
-            resize_target,
-            config,
-            active_lut,
-            state,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
