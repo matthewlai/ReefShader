@@ -42,7 +42,7 @@ fn rec709_to_linear(rgb: vec3<f32>) -> vec3<f32> {
 // ============================================================================
 // Pass 1: 4x4 box downsample RGBA16 + optional 3D LUT + Rec.709 EOTF -> ds_rgb, gb_min
 // ============================================================================
-@group(1) @binding(0) var<storage, read> p1_in_pixels: array<u32>;
+@group(1) @binding(0) var p1_in_tex: texture_2d<u32>;
 @group(1) @binding(1) var<storage, read> p1_lut_table: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read_write> p1_ds_rgb: array<vec4<f32>>;
 @group(1) @binding(3) var<storage, read_write> p1_gb_min: array<f32>;
@@ -91,12 +91,9 @@ fn downsample_and_gb_min(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum = vec3<f32>(0.0);
     var cnt = 0.0;
     for (var y = y0; y < y1; y = y + 1u) {
-        let row = y * params.src_w;
         for (var x = x0; x < x1; x = x + 1u) {
-            let off = (row + x) * 2u;
-            let rg = unpack2x16unorm(p1_in_pixels[off]);
-            let ba = unpack2x16unorm(p1_in_pixels[off + 1u]);
-            var rgb = vec3<f32>(rg.x, rg.y, ba.x);
+            let px = textureLoad(p1_in_tex, vec2<i32>(i32(x), i32(y)), 0);
+            var rgb = vec3<f32>(f32(px.x), f32(px.y), f32(px.z)) * (1.0 / 65535.0);
             if (params.lut_enabled != 0u) {
                 rgb = sample_lut(rgb);
             }

@@ -104,19 +104,15 @@ struct ShaderParams {
     ds_height: u32,
     colour_norm_enabled: u32,
     gamma_enabled: u32,
-    side_by_side: u32,
     gamma: f32,
-    _pad0: u32,
     lut_enabled: u32,
     lut_size: u32,
     dehaze_enabled: u32,
     dehaze_w: u32,
     dehaze_h: u32,
     highlight_rolloff: f32,
-    _pad1: u32,
     luma_min_lin: f32,
     exposure_gain: f32,
-    _pad2: u32,
     gains_lin: [f32; 4],
     lut_domain_min: [f32; 4],
     lut_domain_max: [f32; 4],
@@ -357,21 +353,21 @@ impl ColourPipeline {
         }
     }
 
-    /// Ensures the GPU input `RGBA16` buffer is allocated for `(width, height)` and returns
-    /// `(device, queue, in_pixels)` so an upstream GPU stage (e.g. Gyroflow `WgpuBuffer`) can
-    /// write directly into it without a CPU round-trip.
+    /// Ensures the GPU input `Rgba16Uint` texture is allocated for `(width, height)` and returns
+    /// `(device, queue, in_tex)` so an upstream GPU stage (e.g. Gyroflow `WgpuTexture`) can
+    /// render directly into it with zero copies and no row-alignment constraints.
     ///
     /// Returns `None` if this pipeline is running on the CPU backend.
     pub fn gpu_input_target(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Buffer)> {
+    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture)> {
         match &mut self.backend {
             PipelineBackend::Gpu(engine) => {
                 let _ = engine.ensure_buffers(width, height, false);
                 let bufs = engine.buffers.as_ref().unwrap();
-                Some((&engine.ctx.device, &engine.ctx.queue, &bufs.in_pixels))
+                Some((&engine.ctx.device, &engine.ctx.queue, &bufs.in_tex))
             }
             PipelineBackend::Cpu => None,
         }
@@ -379,15 +375,15 @@ impl ColourPipeline {
 
     /// Uploads a decoded FFmpeg 4:2:0 YUV frame (`YUV420P`, `YUV420P10LE`, `NV12`, `P010LE`)
     /// onto the GPU and converts it into an `Rgba16Uint` `wgpu::Texture` for zero-copy Gyroflow
-    /// `WgpuTexture` input, while also ensuring `in_pixels` is allocated as Gyroflow's
-    /// `WgpuBuffer` output target.
+    /// `WgpuTexture` input, while also ensuring `in_tex` is allocated as Gyroflow's
+    /// zero-copy `WgpuTexture` render target.
     ///
     /// Returns `None` if running on CPU or if the frame's pixel format is unsupported.
     #[cfg(feature = "ffmpeg")]
     pub fn upload_yuv_for_stabilizer(
         &mut self,
         frame: &ffmpeg_next::frame::Video,
-    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture, &wgpu::Buffer)> {
+    ) -> Option<(&wgpu::Device, &wgpu::Queue, &wgpu::Texture, &wgpu::Texture)> {
         let (fmt, w, h, full_range, y_data, y_stride, u_data, u_stride, v_data) =
             crate::yuv_gpu::extract_ffmpeg_yuv_planes(frame)?;
         match &mut self.backend {
@@ -410,14 +406,14 @@ impl ColourPipeline {
                     v_data,
                 );
                 let bufs = engine.buffers.as_ref().unwrap();
-                Some((&engine.ctx.device, &engine.ctx.queue, tex, &bufs.in_pixels))
+                Some((&engine.ctx.device, &engine.ctx.queue, tex, &bufs.in_tex))
             }
             PipelineBackend::Cpu => None,
         }
     }
 
     /// Uploads a decoded FFmpeg 4:2:0 YUV frame onto the GPU and converts it directly into this
-    /// pipeline's `in_pixels` `RGBA16` storage buffer (for use when stabilization is disabled).
+    /// pipeline's `in_tex` `Rgba16Uint` texture (for use when stabilization is disabled).
     ///
     /// Returns `true` if uploaded and converted on GPU, or `false` if running on CPU or the
     /// pixel format is unsupported.
@@ -435,7 +431,7 @@ impl ColourPipeline {
                     .yuv
                     .get_or_insert_with(|| GpuYuvEngine::new(&engine.ctx.device));
                 let bufs = engine.buffers.as_ref().unwrap();
-                yuv.convert_to_buffer(
+                yuv.convert_into_texture(
                     &engine.ctx.device,
                     &engine.ctx.queue,
                     w,
@@ -447,7 +443,7 @@ impl ColourPipeline {
                     u_data,
                     u_stride,
                     v_data,
-                    &bufs.in_pixels,
+                    &bufs.in_tex_view,
                 );
                 true
             }
@@ -990,8 +986,6 @@ pub fn process_rgba16_ancuti(
     state.last_colour_params = FixedColourNorm::default();
     state.last_exposure_gain = 1.0;
 
-    let half_w = w / 2;
-    let side_by_side = config.output.side_by_side;
     let apply_gamma = config.gamma.enabled && (config.gamma.gamma - 1.0).abs() >= 1e-6;
     let out_gamma_lut = apply_gamma.then(|| build_pow_lut(config.gamma.gamma));
 
@@ -999,9 +993,8 @@ pub fn process_rgba16_ancuti(
         .par_chunks_mut(w * 4)
         .zip(rgb.par_chunks(w))
         .for_each(|(px_row, rgb_row)| {
-            let x_end = if side_by_side { half_w } else { w };
             if let Some(ref glut) = out_gamma_lut {
-                for x in 0..x_end {
+                for x in 0..w {
                     let off = x * 4;
                     let p = rgb_row[x];
                     px_row[off] = (sample_lut_01(glut, p[0]) * 65535.0).round() as u16;
@@ -1009,7 +1002,7 @@ pub fn process_rgba16_ancuti(
                     px_row[off + 2] = (sample_lut_01(glut, p[2]) * 65535.0).round() as u16;
                 }
             } else {
-                for x in 0..x_end {
+                for x in 0..w {
                     let off = x * 4;
                     let p = rgb_row[x];
                     px_row[off] = (p[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
@@ -1132,19 +1125,14 @@ pub fn process_rgba16_cpu(
         ([1.0; 3], 0.0, 1.0)
     };
 
-    let half_w = w / 2;
     let gamma = config.gamma.gamma;
     let gamma_enabled = config.gamma.enabled;
     let norm_enabled = norm.enabled;
-    let side_by_side = config.output.side_by_side;
     let shoulder_knee = norm.highlight_rolloff;
 
     for y in 0..h {
         let row_off = y * w * 4;
         for x in 0..w {
-            if side_by_side && x >= half_w {
-                continue;
-            }
             let off = row_off + x * 4;
             let mut rgb = lin_rgb[y * w + x];
             if norm_enabled {
@@ -1179,7 +1167,8 @@ pub fn process_rgba16_cpu(
 struct GpuBuffers {
     width: u32,
     height: u32,
-    in_pixels: wgpu::Buffer,
+    in_tex: wgpu::Texture,
+    in_tex_view: wgpu::TextureView,
     out_pixels: wgpu::Buffer,
     out_staging: wgpu::Buffer,
     hist_buf: wgpu::Buffer,
@@ -1233,10 +1222,10 @@ impl GpuColourEngine {
                         wgpu::BindGroupLayoutEntry {
                             binding: 1,
                             visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
                             },
                             count: None,
                         },
@@ -1407,7 +1396,8 @@ impl GpuColourEngine {
         let (wb_gains, fixed_params) = ancuti.process_rgba16(
             &self.ctx.device,
             &self.ctx.queue,
-            &bufs.in_pixels,
+            &bufs.in_tex,
+            &bufs.in_tex_view,
             &bufs.out_pixels,
             &bufs.out_staging,
             &self.lut_buf,
@@ -1468,7 +1458,7 @@ impl GpuColourEngine {
     fn make_bind_group(
         &self,
         params_buf: &wgpu::Buffer,
-        in_pixels: &wgpu::Buffer,
+        in_tex_view: &wgpu::TextureView,
         out_pixels: &wgpu::Buffer,
         hist_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
@@ -1484,7 +1474,7 @@ impl GpuColourEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: in_pixels.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(in_tex_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1517,12 +1507,25 @@ impl GpuColourEngine {
             let hist_bytes = (HIST_LEN * std::mem::size_of::<u32>()) as u64;
             let params_bytes = std::mem::size_of::<ShaderParams>() as u64;
 
-            let in_pixels = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("in-pixels"),
-                size: pixel_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            let in_tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("in-pixels-tex"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
             });
+            let in_tex_view = in_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let out_pixels = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("out-pixels"),
                 size: pixel_bytes,
@@ -1557,12 +1560,13 @@ impl GpuColourEngine {
             });
 
             let bind_group =
-                self.make_bind_group(&params_buf, &in_pixels, &out_pixels, &hist_buf);
+                self.make_bind_group(&params_buf, &in_tex_view, &out_pixels, &hist_buf);
 
             self.buffers = Some(GpuBuffers {
                 width,
                 height,
-                in_pixels,
+                in_tex,
+                in_tex_view,
                 out_pixels,
                 out_staging,
                 hist_buf,
@@ -1573,7 +1577,7 @@ impl GpuColourEngine {
         } else if lut_rebound {
             let b = self.buffers.as_ref().unwrap();
             let new_bg =
-                self.make_bind_group(&b.params_buf, &b.in_pixels, &b.out_pixels, &b.hist_buf);
+                self.make_bind_group(&b.params_buf, &b.in_tex_view, &b.out_pixels, &b.hist_buf);
             self.buffers.as_mut().unwrap().bind_group = new_bg;
         }
 
@@ -1701,9 +1705,20 @@ impl GpuColourEngine {
         let bufs = self.buffers.as_ref().unwrap();
 
         if let Some(src) = io.src() {
-            self.ctx
-                .queue
-                .write_buffer(&bufs.in_pixels, 0, bytemuck::cast_slice(src));
+            self.ctx.queue.write_texture(
+                bufs.in_tex.as_image_copy(),
+                bytemuck::cast_slice(src),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 8),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
 
         let (dehaze_enabled, dehaze_w, dehaze_h, veiling_light) = if dehaze_active {
@@ -1713,7 +1728,7 @@ impl GpuColourEngine {
             let (veiling, dw, dh) = udcp.estimate_into_t_map(
                 &self.ctx.device,
                 &self.ctx.queue,
-                &bufs.in_pixels,
+                &bufs.in_tex_view,
                 &self.lut_buf,
                 &self.t_map_buf,
                 width,
@@ -1735,19 +1750,15 @@ impl GpuColourEngine {
             ds_height,
             colour_norm_enabled: u32::from(config.colour_norm.enabled),
             gamma_enabled: u32::from(config.gamma.enabled),
-            side_by_side: u32::from(config.output.side_by_side),
             gamma: config.gamma.gamma,
-            _pad0: 0,
             lut_enabled,
             lut_size,
             dehaze_enabled,
             dehaze_w,
             dehaze_h,
             highlight_rolloff: config.colour_norm.highlight_rolloff,
-            _pad1: 0,
             luma_min_lin: 0.0,
             exposure_gain: 1.0,
-            _pad2: 0,
             gains_lin: [1.0; 4],
             lut_domain_min,
             lut_domain_max,
@@ -1880,7 +1891,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_colour_norm_recovers_underwater_red_and_preserves_sbs() {
+    fn cpu_colour_norm_recovers_underwater_red() {
         let w = 16u32;
         let h = 16u32;
         let mut pixels = vec![0u16; (w * h * 4) as usize];
@@ -1900,7 +1911,6 @@ mod tests {
         let mut cfg = ProcessingConfig::default();
         cfg.force_cpu = true;
         cfg.gamma.enabled = false;
-        cfg.output.side_by_side = true;
         cfg.colour_norm.method = ColourNormMethod::Udcp;
         cfg.colour_norm.downsample_win = 1;
         cfg.colour_norm.dehaze = 0.0;
@@ -1911,16 +1921,11 @@ mod tests {
         let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
-        // Left half should be stretched: red gain is clamped at max_gain (10.0), boosting red.
+        // Red gain is clamped at max_gain (10.0), boosting red across the full frame.
         let left_bright_off = (7 * 4) as usize;
         assert!(pixels[left_bright_off] > original[left_bright_off] * 4);
-
-        // Right half (x >= w / 2) should be untouched in side-by-side mode.
         let right_off = (8 * 4) as usize;
-        assert_eq!(
-            &pixels[right_off..right_off + 4],
-            &original[right_off..right_off + 4]
-        );
+        assert!(pixels[right_off] > original[right_off] * 4);
     }
 
     #[test]
@@ -2051,7 +2056,7 @@ LUT_3D_SIZE 2
     }
 
     #[test]
-    fn cpu_ancuti_preserves_side_by_side_and_applies_gamma() {
+    fn cpu_ancuti_boosts_red_and_applies_gamma() {
         let w = 64u32;
         let h = 48u32;
         let mut pixels = vec![0u16; (w * h * 4) as usize];
@@ -2071,23 +2076,17 @@ LUT_3D_SIZE 2
         cfg.force_cpu = true;
         cfg.colour_norm.method = ColourNormMethod::Ancuti;
         cfg.colour_norm.temporal_smoothing = 0.0;
-        cfg.output.side_by_side = true;
         cfg.gamma.enabled = true;
         cfg.gamma.gamma = 1.1;
 
         let mut pipeline = ColourPipeline::new(true).unwrap();
         pipeline.process_rgba16(&mut pixels, w, h, &cfg).unwrap();
 
-        // Right half untouched
-        for y in 0..h {
-            for x in (w / 2)..w {
-                let off = ((y * w + x) * 4) as usize;
-                assert_eq!(&pixels[off..off + 4], &orig[off..off + 4]);
-            }
-        }
-        // Left half red boosted
+        // Red channel should be boosted across the full frame.
         let mid_left = ((h / 2) * w + w / 4) as usize * 4;
         assert!(pixels[mid_left] > orig[mid_left] * 2);
+        let mid_right = ((h / 2) * w + 3 * w / 4) as usize * 4;
+        assert!(pixels[mid_right] > orig[mid_right] * 2);
     }
 
     #[test]

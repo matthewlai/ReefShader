@@ -773,13 +773,6 @@ pub fn transcode_video_with_progress(
     let mut out_rgba_buf: Vec<u16> = vec![0u16; (out_w as usize) * (out_h as usize) * 4];
     let mut raw_sbs_buf: Vec<u16> = Vec::new();
 
-    // Always run colour correction on the full frame without side-by-side splitting so white
-    // balance and exposure match the uncropped preview; overlay the raw left half after crop.
-    let mut colour_config = config.clone();
-    if config.output.side_by_side {
-        colour_config.output.side_by_side = false;
-    }
-
     let meta_total_frames = {
         let stream = ictx.stream(best_video_idx).ok_or_else(|| {
             ReefShaderError::Message(format!("No video stream found in {}", input.display()))
@@ -853,58 +846,54 @@ pub fn transcode_video_with_progress(
             let can_use_gpu_yuv = !config.force_cpu
                 && !config.output.side_by_side
                 && pipeline.backend() == ColourBackend::Wgpu;
-            let stride_aligned =
-                (src_w as usize * 8) % (wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) == 0;
 
             let mut handled_on_gpu = false;
             if can_use_gpu_yuv {
                 if let Some(stab) = stabilizer {
-                    if stride_aligned {
-                        let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
-                        let base = *first_pts_us.get_or_insert(us);
-                        if us < base {
-                            return Err(ReefShaderError::Message(format!(
-                                "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
-                            )));
-                        }
-                        let frame_ts_us = us - base;
+                    let us = src_ts.rescale(in_video_tb, Rational(1, 1_000_000));
+                    let base = *first_pts_us.get_or_insert(us);
+                    if us < base {
+                        return Err(ReefShaderError::Message(format!(
+                            "Non-monotonic frame timestamp at frame {frames_processed}: {us} us < initial {base} us"
+                        )));
+                    }
+                    let frame_ts_us = us - base;
 
-                        let t_sws_in = Instant::now();
-                        if let Some((device, queue, src_tex, dst_buf)) =
-                            pipeline.upload_yuv_for_stabilizer(&decoded)
-                        {
-                            if do_prof {
-                                prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;
-                            }
-                            let t_stab = Instant::now();
-                            stab.stabilize_wgpu_texture_to_wgpu_buffer(
-                                frame_ts_us,
-                                frames_processed,
-                                src_tex,
-                                (src_w, src_h),
-                                dst_buf,
-                                (src_w, src_h),
-                                device,
-                                queue,
-                            )?;
-                            if do_prof {
-                                prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
-                            }
-                            let t_col = Instant::now();
-                            pipeline.process_gpu_input_and_crop_rgba16(
-                                src_w,
-                                src_h,
-                                crop_rect,
-                                &mut out_rgba_buf,
-                                out_w,
-                                out_h,
-                                &colour_config,
-                            )?;
-                            if do_prof {
-                                prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
-                            }
-                            handled_on_gpu = true;
+                    let t_sws_in = Instant::now();
+                    if let Some((device, queue, src_tex, dst_tex)) =
+                        pipeline.upload_yuv_for_stabilizer(&decoded)
+                    {
+                        if do_prof {
+                            prof_sws_in_ms += t_sws_in.elapsed().as_secs_f64() * 1000.0;
                         }
+                        let t_stab = Instant::now();
+                        stab.stabilize_wgpu_texture_to_wgpu_texture(
+                            frame_ts_us,
+                            frames_processed,
+                            src_tex,
+                            (src_w, src_h),
+                            dst_tex,
+                            (src_w, src_h),
+                            device,
+                            queue,
+                        )?;
+                        if do_prof {
+                            prof_stab_ms += t_stab.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        let t_col = Instant::now();
+                        pipeline.process_gpu_input_and_crop_rgba16(
+                            src_w,
+                            src_h,
+                            crop_rect,
+                            &mut out_rgba_buf,
+                            out_w,
+                            out_h,
+                            config,
+                        )?;
+                        if do_prof {
+                            prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        handled_on_gpu = true;
                     }
                 } else {
                     let t_sws_in = Instant::now();
@@ -920,7 +909,7 @@ pub fn transcode_video_with_progress(
                             &mut out_rgba_buf,
                             out_w,
                             out_h,
-                            &colour_config,
+                            config,
                         )?;
                         if do_prof {
                             prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
@@ -972,21 +961,20 @@ pub fn transcode_video_with_progress(
                     }
                     let frame_ts_us = us - base;
 
-                    let use_gpu_handoff = !config.force_cpu
-                        && pipeline.backend() == ColourBackend::Wgpu
-                        && stride_aligned;
+                    let use_gpu_handoff =
+                        !config.force_cpu && pipeline.backend() == ColourBackend::Wgpu;
 
                     if use_gpu_handoff {
                         let t_stab = Instant::now();
-                        let (device, queue, in_buf) = pipeline
+                        let (device, queue, in_tex) = pipeline
                             .gpu_input_target(src_w, src_h)
                             .expect("Wgpu colour pipeline must provide GPU input target");
-                        stab.stabilize_rgba16_to_wgpu_buffer(
+                        stab.stabilize_rgba16_to_wgpu_texture(
                             frame_ts_us,
                             frames_processed,
                             &mut src_rgba_buf,
                             (src_w, src_h),
-                            in_buf,
+                            in_tex,
                             (src_w, src_h),
                             device,
                             queue,
@@ -1002,7 +990,7 @@ pub fn transcode_video_with_progress(
                             &mut out_rgba_buf,
                             out_w,
                             out_h,
-                            &colour_config,
+                            config,
                         )?;
                         if do_prof {
                             prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
@@ -1030,7 +1018,7 @@ pub fn transcode_video_with_progress(
                             &mut out_rgba_buf,
                             out_w,
                             out_h,
-                            &colour_config,
+                            config,
                         )?;
                         if do_prof {
                             prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;
@@ -1046,7 +1034,7 @@ pub fn transcode_video_with_progress(
                         &mut out_rgba_buf,
                         out_w,
                         out_h,
-                        &colour_config,
+                        config,
                     )?;
                     if do_prof {
                         prof_colour_ms += t_col.elapsed().as_secs_f64() * 1000.0;

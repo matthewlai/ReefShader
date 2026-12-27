@@ -112,13 +112,15 @@ struct TimestampProfiler {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct AncutiParams {
+    wb_gains: [f32; 4],
+    lut_domain_min: [f32; 4],
+    lut_domain_max: [f32; 4],
     width: u32,
     height: u32,
     dst_w: u32,
     dst_h: u32,
     lut_enabled: u32,
     lut_size: u32,
-    side_by_side: u32,
     gamma_enabled: u32,
     gamma: f32,
     gamma_contrast: f32,
@@ -128,9 +130,6 @@ struct AncutiParams {
     dr: f32,
     db: f32,
     num_partials: u32,
-    wb_gains: [f32; 4],
-    lut_domain_min: [f32; 4],
-    lut_domain_max: [f32; 4],
 }
 
 struct PyramidLevelBuffers {
@@ -194,6 +193,19 @@ pub(crate) struct GpuAncutiEngine {
     buffers: Option<AncutiGpuBuffers>,
     ts_prof: Option<TimestampProfiler>,
     prof: AncutiProfileAccum,
+}
+
+fn uint_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -297,8 +309,9 @@ impl GpuAncutiEngine {
         });
 
         let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
-        let raw_size = std::mem::size_of::<AncutiParams>() as u32;
-        let params_stride = raw_size.div_ceil(align) * align;
+        // WGSL rounds uniform struct size up to a multiple of its 16-byte alignment (vec4).
+        let binding_size = (std::mem::size_of::<AncutiParams>() as u32).next_multiple_of(16);
+        let params_stride = binding_size.div_ceil(align) * align;
 
         let params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ancuti-params-bgl"),
@@ -308,7 +321,7 @@ impl GpuAncutiEngine {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(raw_size as u64),
+                    min_binding_size: wgpu::BufferSize::new(binding_size as u64),
                 },
                 count: None,
             }],
@@ -329,7 +342,7 @@ impl GpuAncutiEngine {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &params_buf,
                     offset: 0,
-                    size: wgpu::BufferSize::new(raw_size as u64),
+                    size: wgpu::BufferSize::new(binding_size as u64),
                 }),
             }],
         });
@@ -356,7 +369,7 @@ impl GpuAncutiEngine {
             &shader,
             &params_bgl,
             &[
-                storage_entry(0, true),
+                uint_tex_entry(0),
                 storage_entry(1, true),
                 storage_entry(2, false),
                 storage_entry(3, false),
@@ -504,8 +517,7 @@ impl GpuAncutiEngine {
                 storage_entry(0, true),
                 storage_entry(1, true),
                 storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, false),
+                storage_entry(3, false),
             ],
             "pyramid_single_pack",
         );
@@ -536,7 +548,6 @@ impl GpuAncutiEngine {
                 storage_entry(4, true),
                 storage_entry(5, true),
                 storage_entry(6, false),
-                storage_entry(7, true),
             ],
             "pyramid_reconstruct_and_pack",
         );
@@ -708,7 +719,8 @@ impl GpuAncutiEngine {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        in_pixels: &wgpu::Buffer,
+        in_tex: &wgpu::Texture,
+        in_tex_view: &wgpu::TextureView,
         out_pixels: &wgpu::Buffer,
         out_staging: &wgpu::Buffer,
         lut_buf: &wgpu::Buffer,
@@ -741,13 +753,15 @@ impl GpuAncutiEngine {
 
         let apply_gamma = config.gamma.enabled && (config.gamma.gamma - 1.0).abs() >= 1e-6;
         let mut base_params = AncutiParams {
+            wb_gains: [1.0; 4],
+            lut_domain_min,
+            lut_domain_max,
             width,
             height,
             dst_w: width,
             dst_h: height,
             lut_enabled,
             lut_size,
-            side_by_side: u32::from(config.output.side_by_side),
             gamma_enabled: u32::from(apply_gamma),
             gamma: config.gamma.gamma,
             gamma_contrast: cfg.gamma_contrast,
@@ -757,9 +771,6 @@ impl GpuAncutiEngine {
             dr: 0.0,
             db: 0.0,
             num_partials: bufs.num_partials,
-            wb_gains: [1.0; 4],
-            lut_domain_min,
-            lut_domain_max,
         };
 
         let wg_x = width.div_ceil(16);
@@ -775,10 +786,23 @@ impl GpuAncutiEngine {
             })
         };
 
-        // Upload RGBA16 input pixels (unless already resident on GPU, e.g. from Gyroflow WgpuBuffer).
+        // Upload RGBA16 input pixels (unless already resident on GPU, e.g. from Gyroflow/YUV WgpuTexture).
         let t0 = Instant::now();
         if let Some(src) = io.src() {
-            queue.write_buffer(in_pixels, 0, bytemuck::cast_slice(src));
+            queue.write_texture(
+                in_tex.as_image_copy(),
+                bytemuck::cast_slice(src),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 8),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
         let dt_upload = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -787,11 +811,28 @@ impl GpuAncutiEngine {
         // --------------------------------------------------------------------
         let t0 = Instant::now();
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
-        let bg_unpack = make_bg(
-            device,
-            &self.unpack_lut_and_sum,
-            &[in_pixels, lut_buf, &bufs.rgb_buf, &bufs.partials_buf],
-        );
+        let bg_unpack = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ancuti-unpack-bg"),
+            layout: &self.unpack_lut_and_sum.get_bind_group_layout(1),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(in_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lut_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bufs.rgb_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: bufs.partials_buf.as_entire_binding(),
+                },
+            ],
+        });
         let bg_reduce = make_bg(
             device,
             &self.reduce_partials,
@@ -1087,7 +1128,6 @@ impl GpuAncutiEngine {
                     &bufs.input1_buf,
                     &bufs.input2_buf,
                     &bufs.w_buf_a,
-                    in_pixels,
                     out_pixels,
                 ],
             );
@@ -1243,7 +1283,6 @@ impl GpuAncutiEngine {
                             &next.g2,
                             src_acc,
                             out_pixels,
-                            in_pixels,
                         ],
                     );
                     let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {

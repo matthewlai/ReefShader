@@ -427,9 +427,6 @@ impl PreviewSession {
             pipeline.reset_temporal_state();
         }
 
-        let mut preview_colour_cfg = config.clone();
-        preview_colour_cfg.output.side_by_side = false;
-
         let lens_profile_name = if config.gyroflow.enabled {
             let needs_rebuild = match &self.stabilizer {
                 Some(cached) => {
@@ -474,19 +471,18 @@ impl PreviewSession {
             pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
 
             let use_gpu_handoff = !config.force_cpu
-                && pipeline.backend() == crate::colour::ColourBackend::Wgpu
-                && (out_w as usize * 8) % (wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) == 0;
+                && pipeline.backend() == crate::colour::ColourBackend::Wgpu;
 
             if use_gpu_handoff {
-                let (device, queue, in_buf) = pipeline
+                let (device, queue, in_tex) = pipeline
                     .gpu_input_target(out_w, out_h)
                     .expect("Wgpu colour pipeline must provide GPU input target");
-                cached_stab.stabilizer.stabilize_rgba16_to_wgpu_buffer(
+                cached_stab.stabilizer.stabilize_rgba16_to_wgpu_texture(
                     timestamp_us,
                     frame_index,
                     &mut self.stab_src_scratch,
                     (src_w, src_h),
-                    in_buf,
+                    in_tex,
                     (out_w, out_h),
                     device,
                     queue,
@@ -498,7 +494,7 @@ impl PreviewSession {
                     &mut self.out_rgba_buf,
                     out_w,
                     out_h,
-                    &preview_colour_cfg,
+                    config,
                 )?;
             } else {
                 self.out_rgba_buf
@@ -513,7 +509,7 @@ impl PreviewSession {
                     (out_w, out_h),
                 )?;
 
-                pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
+                pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, config)?;
             }
 
             crop_and_resize_rgba16(
@@ -541,7 +537,7 @@ impl PreviewSession {
             self.out_rgba_buf.copy_from_slice(&self.raw_preview_buf);
 
             pipeline.set_detected_colour_profile(Some(self.metadata.detected_colour_profile));
-            pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, &preview_colour_cfg)?;
+            pipeline.process_rgba16(&mut self.out_rgba_buf, out_w, out_h, config)?;
             self.stabilizer
                 .as_ref()
                 .and_then(|s| s.stabilizer.lens_profile_name())
@@ -771,11 +767,6 @@ pub fn export_snapshot_jpeg(
         let mut src_rgba_buf = Vec::new();
         crate::video::copy_frame_to_rgba16_buf(&src_rgba_frame, src_w, src_h, &mut src_rgba_buf);
 
-        let mut colour_cfg = config.clone();
-        if config.output.side_by_side {
-            colour_cfg.output.side_by_side = false;
-        }
-
         if config.gyroflow.enabled {
             let stab = Stabilizer::new(&config.gyroflow, config.force_cpu)?;
             stab.prepare(
@@ -804,7 +795,7 @@ pub fn export_snapshot_jpeg(
                 &mut out_rgba_buf,
                 out_w,
                 out_h,
-                &colour_cfg,
+                config,
             )?;
         } else {
             pipeline.process_and_crop_rgba16(
@@ -815,7 +806,7 @@ pub fn export_snapshot_jpeg(
                 &mut out_rgba_buf,
                 out_w,
                 out_h,
-                &colour_cfg,
+                config,
             )?;
         }
 

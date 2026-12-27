@@ -5,13 +5,15 @@
 // pack2x16float / unpack2x16float) for 2x memory bandwidth and compact VRAM footprint.
 
 struct AncutiParams {
+    wb_gains: vec4<f32>,
+    lut_domain_min: vec4<f32>,
+    lut_domain_max: vec4<f32>,
     width: u32,
     height: u32,
     dst_w: u32,
     dst_h: u32,
     lut_enabled: u32,
     lut_size: u32,
-    side_by_side: u32,
     gamma_enabled: u32,
     gamma: f32,
     gamma_contrast: f32,
@@ -21,9 +23,6 @@ struct AncutiParams {
     dr: f32,
     db: f32,
     num_partials: u32,
-    wb_gains: vec4<f32>,
-    lut_domain_min: vec4<f32>,
-    lut_domain_max: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: AncutiParams;
@@ -51,7 +50,7 @@ fn pack_rgba16u(v: vec4<f32>) -> vec2<u32> {
 // ============================================================================
 // Pass 1: Unpack RGBA16 + optional 3D LUT -> packed f16 RGB + workgroup sum
 // ============================================================================
-@group(1) @binding(0) var<storage, read> p1_in_pixels: array<u32>;
+@group(1) @binding(0) var p1_in_tex: texture_2d<u32>;
 @group(1) @binding(1) var<storage, read> p1_lut_table: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read_write> p1_rgb_out: array<u32>;
 @group(1) @binding(3) var<storage, read_write> p1_partials: array<vec4<f32>>;
@@ -99,7 +98,8 @@ fn unpack_lut_and_sum(
     var val = vec4<f32>(0.0);
     if (gid.x < params.width && gid.y < params.height) {
         let off = (gid.y * params.width + gid.x) * 2u;
-        var rgb = unpack_rgba16u(p1_in_pixels[off], p1_in_pixels[off + 1u]).xyz;
+        let px = textureLoad(p1_in_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        var rgb = vec3<f32>(f32(px.x), f32(px.y), f32(px.z)) * (1.0 / 65535.0);
         if (params.lut_enabled != 0u) {
             rgb = sample_lut(rgb);
         }
@@ -665,8 +665,7 @@ fn pyramid_base_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(1) @binding(0) var<storage, read> s1_g1: array<u32>;
 @group(1) @binding(1) var<storage, read> s1_g2: array<u32>;
 @group(1) @binding(2) var<storage, read> s1_w1: array<f32>;
-@group(1) @binding(3) var<storage, read> s1_in_pixels: array<u32>;
-@group(1) @binding(4) var<storage, read_write> s1_out_pixels: array<u32>;
+@group(1) @binding(3) var<storage, read_write> s1_out_pixels: array<u32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn pyramid_single_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -675,13 +674,6 @@ fn pyramid_single_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * params.width + gid.x;
     let off = idx * 2u;
-    let orig = unpack_rgba16u(s1_in_pixels[off], s1_in_pixels[off + 1u]);
-    if (params.side_by_side != 0u && gid.x >= params.width / 2u) {
-        let pk = pack_rgba16u(orig);
-        s1_out_pixels[off] = pk.x;
-        s1_out_pixels[off + 1u] = pk.y;
-        return;
-    }
     let a = s1_w1[idx];
     let b = 1.0 - a;
     let c1 = unpack_rgb16f(s1_g1[off], s1_g1[off + 1u]);
@@ -690,7 +682,7 @@ fn pyramid_single_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.gamma_enabled != 0u) {
         rgb = clamp(pow(rgb, vec3<f32>(params.gamma)), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let pk = pack_rgba16u(vec4<f32>(rgb, orig.w));
+    let pk = pack_rgba16u(vec4<f32>(rgb, 1.0));
     s1_out_pixels[off] = pk.x;
     s1_out_pixels[off + 1u] = pk.y;
 }
@@ -702,7 +694,6 @@ fn pyramid_single_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(1) @binding(4) var<storage, read> rec_next2: array<u32>;
 @group(1) @binding(5) var<storage, read> rec_src_acc: array<u32>;
 @group(1) @binding(6) var<storage, read_write> rec_dst_acc: array<u32>;
-@group(1) @binding(7) var<storage, read> rec_in_pixels: array<u32>;
 
 fn bilerp_next1(nw: u32, x0: u32, x1: u32, y0: u32, y1: u32, wx: f32, wy: f32) -> vec3<f32> {
     let o00 = (y0 * nw + x0) * 2u;
@@ -783,13 +774,6 @@ fn pyramid_reconstruct_and_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * cw + gid.x;
     let off = idx * 2u;
-    let orig = unpack_rgba16u(rec_in_pixels[off], rec_in_pixels[off + 1u]);
-    if (params.side_by_side != 0u && gid.x >= cw / 2u) {
-        let pk = pack_rgba16u(orig);
-        rec_dst_acc[off] = pk.x;
-        rec_dst_acc[off + 1u] = pk.y;
-        return;
-    }
 
     let nw = params.dst_w;
     let nh = params.dst_h;
@@ -815,7 +799,7 @@ fn pyramid_reconstruct_and_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.gamma_enabled != 0u) {
         rgb = clamp(pow(rgb, vec3<f32>(params.gamma)), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let pk = pack_rgba16u(vec4<f32>(rgb, orig.w));
+    let pk = pack_rgba16u(vec4<f32>(rgb, 1.0));
     rec_dst_acc[off] = pk.x;
     rec_dst_acc[off + 1u] = pk.y;
 }

@@ -1,7 +1,6 @@
 //! wgpu GPU compute converter for ITU-R BT.709 4:2:0 YUV (`YUV420P`, `YUV420P10LE`, `NV12`,
-//! `P010LE`) directly into either:
-//! - an `Rgba16Uint` `wgpu::Texture` (for zero-copy Gyroflow `BufferSource::WgpuTexture` input), or
-//! - a packed `RGBA16` `wgpu::Buffer` (for direct `ColourPipeline` input when stabilization is off).
+//! `P010LE`) directly into an `Rgba16Uint` `wgpu::Texture` for zero-copy handoff to either
+//! Gyroflow (`BufferSource::WgpuTexture`) or `ColourPipeline`.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -51,9 +50,7 @@ pub(crate) struct GpuYuvEngine {
     params_buf: wgpu::Buffer,
     input_bgl: wgpu::BindGroupLayout,
     tex_out_bgl: wgpu::BindGroupLayout,
-    buf_out_bgl: wgpu::BindGroupLayout,
     to_texture_pipeline: wgpu::ComputePipeline,
-    to_buffer_pipeline: wgpu::ComputePipeline,
     planes: Option<PlaneTextures>,
     out_tex: Option<OutputTexture>,
 }
@@ -116,20 +113,6 @@ impl GpuYuvEngine {
             }],
         });
 
-        let buf_out_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuv-buf-out-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
         let to_tex_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv-to-tex-layout"),
             bind_group_layouts: &[Some(&input_bgl), Some(&tex_out_bgl)],
@@ -145,28 +128,11 @@ impl GpuYuvEngine {
                 cache: None,
             });
 
-        let to_buf_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuv-to-buf-layout"),
-            bind_group_layouts: &[Some(&input_bgl), Some(&buf_out_bgl)],
-            immediate_size: 0,
-        });
-        let to_buffer_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("yuv-to-buffer"),
-                layout: Some(&to_buf_layout),
-                module: &shader,
-                entry_point: Some("yuv_to_buffer"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
         Self {
             params_buf,
             input_bgl,
             tex_out_bgl,
-            buf_out_bgl,
             to_texture_pipeline,
-            to_buffer_pipeline,
             planes: None,
             out_tex: None,
         }
@@ -289,7 +255,9 @@ impl GpuYuvEngine {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Uint,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             texture_binding_view_dimension: None,
             view_formats: &[],
         });
@@ -447,10 +415,10 @@ impl GpuYuvEngine {
         &out.tex
     }
 
-    /// Uploads YUV planes and dispatches `yuv_to_buffer` directly into `dst_buf`
-    /// (packed `u16x4`, `width * height * 8` bytes).
+    /// Uploads YUV planes and dispatches `yuv_to_texture` directly into a caller-provided
+    /// `Rgba16Uint` storage texture view (e.g. `ColourPipeline`'s `in_tex` when stabilization is off).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn convert_to_buffer(
+    pub(crate) fn convert_into_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -463,7 +431,7 @@ impl GpuYuvEngine {
         u_data: &[u8],
         u_stride: u32,
         v_data: Option<(&[u8], u32)>,
-        dst_buf: &wgpu::Buffer,
+        dst_view: &wgpu::TextureView,
     ) {
         self.upload_planes(
             device, queue, width, height, format, full_range, y_data, y_stride, u_data, u_stride,
@@ -471,23 +439,23 @@ impl GpuYuvEngine {
         );
         let p = self.planes.as_ref().unwrap();
         let out_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuv-buf-out-bg"),
-            layout: &self.buf_out_bgl,
+            label: Some("yuv-ext-tex-out-bg"),
+            layout: &self.tex_out_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: dst_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::TextureView(dst_view),
             }],
         });
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("yuv-to-buf-enc"),
+            label: Some("yuv-to-ext-tex-enc"),
         });
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("yuv-to-buf-pass"),
+                label: Some("yuv-to-ext-tex-pass"),
                 timestamp_writes: None,
             });
-            cp.set_pipeline(&self.to_buffer_pipeline);
+            cp.set_pipeline(&self.to_texture_pipeline);
             cp.set_bind_group(0, &p.input_bg, &[]);
             cp.set_bind_group(1, &out_bg, &[]);
             cp.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
@@ -530,8 +498,16 @@ mod tests {
     use super::*;
     use crate::gpu::GpuContext;
 
-    fn read_gpu_buf(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, len_u16: usize) -> Vec<u16> {
-        let byte_len = (len_u16 * 2) as u64;
+    fn read_gpu_tex(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u16> {
+        let bytes_per_row = w * 8;
+        assert_eq!(bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        let byte_len = u64::from(bytes_per_row) * u64::from(h);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("yuv-test-staging"),
             size: byte_len,
@@ -541,7 +517,22 @@ mod tests {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("yuv-test-copy"),
         });
-        enc.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         queue.submit(Some(enc.finish()));
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -570,12 +561,6 @@ mod tests {
 
         let w = 64u32;
         let h = 48u32;
-        let dst_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuv-test-dst"),
-            size: u64::from(w) * u64::from(h) * 8,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
 
         for (pix_fmt, full_range) in [
             (Pixel::YUV420P, false),
@@ -664,8 +649,8 @@ mod tests {
             assert!(crate::yuv::yuv_frame_to_rgba16(&f, &mut cpu_out));
 
             let (fmt, fw, fh, fr, yd, ys, ud, us, vd) = extract_ffmpeg_yuv_planes(&f).unwrap();
-            gpu.convert_to_buffer(&ctx.device, &ctx.queue, fw, fh, fmt, fr, yd, ys, ud, us, vd, &dst_buf);
-            let gpu_out = read_gpu_buf(&ctx.device, &ctx.queue, &dst_buf, (w * h * 4) as usize);
+            let tex = gpu.convert_to_texture(&ctx.device, &ctx.queue, fw, fh, fmt, fr, yd, ys, ud, us, vd);
+            let gpu_out = read_gpu_tex(&ctx.device, &ctx.queue, tex, w, h);
 
             let max_diff = cpu_out
                 .iter()

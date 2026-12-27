@@ -1,10 +1,7 @@
 // ITU-R BT.709 YUV 4:2:0 (YUV420P, YUV420P10LE, NV12, P010LE) -> full-range RGBA16 compute shader.
 //
-// Two entry points:
-// - `yuv_to_texture`: writes directly into a `rgba16uint` storage texture for zero-copy Gyroflow
-//   `BufferSource::WgpuTexture` input (`texture_copy: false`).
-// - `yuv_to_buffer`: writes packed `u16x4` (`array<u32>`) directly into `ColourPipeline`'s
-//   `in_pixels` storage buffer when stabilization is disabled.
+// Writes directly into a `rgba16uint` storage texture for zero-copy handoff to either Gyroflow
+// (`BufferSource::WgpuTexture`, `texture_copy: false`) or `ColourPipeline`'s `in_tex`.
 
 struct YuvParams {
     width: u32,
@@ -27,7 +24,6 @@ struct YuvParams {
 @group(0) @binding(3) var v_tex: texture_2d<u32>;
 
 @group(1) @binding(0) var dst_tex: texture_storage_2d<rgba16uint, write>;
-@group(1) @binding(0) var<storage, read_write> dst_buf: array<u32>;
 
 const BT709_VR: f32 = 1.5748;
 const BT709_UG: f32 = -0.18732427;
@@ -88,15 +84,4 @@ fn yuv_to_texture(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = convert_pixel(gid.x, gid.y);
     textureStore(dst_tex, vec2<i32>(i32(gid.x), i32(gid.y)), px);
-}
-
-@compute @workgroup_size(16, 16)
-fn yuv_to_buffer(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.width || gid.y >= params.height) {
-        return;
-    }
-    let px = convert_pixel(gid.x, gid.y);
-    let base = (gid.y * params.width + gid.x) * 2u;
-    dst_buf[base] = px.x | (px.y << 16u);
-    dst_buf[base + 1u] = px.z | (px.w << 16u);
 }

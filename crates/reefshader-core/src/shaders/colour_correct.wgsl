@@ -6,19 +6,15 @@ struct Params {
     ds_height: u32,
     colour_norm_enabled: u32,
     gamma_enabled: u32,
-    side_by_side: u32,
     gamma: f32,
-    _pad0: u32,
     lut_enabled: u32,
     lut_size: u32,
     dehaze_enabled: u32,
     dehaze_w: u32,
     dehaze_h: u32,
     highlight_rolloff: f32,
-    _pad1: u32,
     luma_min_lin: f32,
     exposure_gain: f32,
-    _pad2: u32,
     gains_lin: vec4<f32>,
     lut_domain_min: vec4<f32>,
     lut_domain_max: vec4<f32>,
@@ -33,7 +29,7 @@ const REC709_BETA: f32 = 0.01805397;
 const REC709_BETA_OETF: f32 = 0.08124286; // 4.5 * REC709_BETA
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> in_pixels: array<u32>;
+@group(0) @binding(1) var in_tex: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read_write> out_pixels: array<u32>;
 @group(0) @binding(3) var<storage, read_write> histogram: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read> lut_table: array<vec4<f32>>;
@@ -42,10 +38,8 @@ const REC709_BETA_OETF: f32 = 0.08124286; // 4.5 * REC709_BETA
 fn load_pixel(x: u32, y: u32) -> vec4<f32> {
     let cx = min(x, params.width - 1u);
     let cy = min(y, params.height - 1u);
-    let idx = (cy * params.width + cx) * 2u;
-    let rg = unpack2x16unorm(in_pixels[idx]);
-    let ba = unpack2x16unorm(in_pixels[idx + 1u]);
-    return vec4<f32>(rg.x, rg.y, ba.x, ba.y);
+    let px = textureLoad(in_tex, vec2<i32>(i32(cx), i32(cy)), 0);
+    return vec4<f32>(px) * (1.0 / 65535.0);
 }
 
 fn store_pixel(x: u32, y: u32, rgba: vec4<f32>) {
@@ -236,10 +230,6 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let orig = load_pixel(gid.x, gid.y);
-    if (params.side_by_side != 0u && gid.x >= params.width / 2u) {
-        store_pixel(gid.x, gid.y, orig);
-        return;
-    }
 
     // Pre-stage: Optional Input LUT (e.g. D-Log M -> Rec.709) + Rec.709 EOTF (Linear light)
     var rgb = orig.xyz;

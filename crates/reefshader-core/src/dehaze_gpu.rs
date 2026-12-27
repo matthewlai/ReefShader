@@ -185,7 +185,16 @@ impl GpuUdcpEngine {
             &shader,
             &params_bgl,
             &[
-                storage_entry(0, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 storage_entry(1, true),
                 storage_entry(2, false),
                 storage_entry(3, false),
@@ -357,7 +366,7 @@ impl GpuUdcpEngine {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        in_pixels: &wgpu::Buffer,
+        in_tex_view: &wgpu::TextureView,
         lut_buf: &wgpu::Buffer,
         t_map_buf: &wgpu::Buffer,
         width: u32,
@@ -406,11 +415,28 @@ impl GpuUdcpEngine {
         let wg_x = dw.div_ceil(16);
         let wg_y = dh.div_ceil(16);
 
-        let bg_ds = make_bg(
-            device,
-            &self.downsample_and_gb_min,
-            &[in_pixels, lut_buf, &bufs.ds_rgb, &bufs.f32_a],
-        );
+        let bg_ds = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("udcp-ds-bg"),
+            layout: &self.downsample_and_gb_min.get_bind_group_layout(1),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(in_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lut_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bufs.ds_rgb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: bufs.f32_a.as_entire_binding(),
+                },
+            ],
+        });
         let bg_mf_h = make_bg(device, &self.min_filter_h, &[&bufs.f32_a, &bufs.f32_b]);
         let bg_mf_v = make_bg(device, &self.min_filter_v, &[&bufs.f32_b, &bufs.f32_a]);
         let bg_hist = make_bg(
