@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_wgpu_buffer_handoff_matches_cpu_handoff() {
+    fn gpu_wgpu_texture_handoff_matches_cpu_handoff() {
         init_ffmpeg().unwrap();
         let path = test_file("wobbegong.mp4");
         let meta = probe_video(&path).unwrap();
@@ -570,18 +570,69 @@ mod tests {
         let proc_cfg = crate::config::ProcessingConfig::default();
         let mut pipeline = crate::colour::ColourPipeline::new(false).unwrap();
 
-        // 1. CPU round-trip path: Gyroflow GPU -> CPU -> Colour GPU -> CPU
-        let mut src_cpu_path = src.clone();
+        // Upload source frame once onto ReefShader's wgpu device so both paths execute
+        // Gyroflow's wgpu backend on the exact same device (including software Lavapipe/WARP).
+        let src_tex = {
+            let (device, queue, _) = pipeline.gpu_input_target(w, h).unwrap();
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stab-test-src"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                tex.as_image_copy(),
+                bytemuck::cast_slice(&src),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 8),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex
+        };
+
+        // 1. CPU handoff path: Gyroflow wgpu -> CPU -> Colour wgpu -> CPU
         let mut stab_cpu_out = vec![0u16; src.len()];
-        stab.stabilize_rgba16(
-            3_000_000,
-            150,
-            &mut src_cpu_path,
-            (w, h),
-            &mut stab_cpu_out,
-            (w, h),
-        )
-        .unwrap();
+        {
+            let (device, queue, _) = pipeline.gpu_input_target(w, h).unwrap();
+            let mut buffers = Buffers {
+                input: BufferDescription {
+                    size: (w as usize, h as usize, (w as usize) * 8),
+                    data: BufferSource::WgpuTexture {
+                        texture: &src_tex,
+                        device,
+                        queue,
+                    },
+                    texture_copy: false,
+                    ..Default::default()
+                },
+                output: BufferDescription {
+                    size: (w as usize, h as usize, (w as usize) * 8),
+                    data: BufferSource::Cpu {
+                        buffer: bytemuck::cast_slice_mut(&mut stab_cpu_out),
+                    },
+                    ..Default::default()
+                },
+            };
+            stab.inner()
+                .process_pixels::<RGBA16>(3_000_000, Some(150), &mut buffers)
+                .unwrap();
+        }
         let mut out_cpu_path = Vec::new();
         pipeline
             .process_and_crop_rgba16(
@@ -599,20 +650,21 @@ mod tests {
         // Reset temporal state so both paths compute identical colour normalization.
         pipeline.reset_temporal_state();
 
-        // 2. Direct GPU handoff path: Gyroflow GPU -> WgpuTexture -> Colour GPU -> CPU
-        let mut src_gpu_path = src;
-        let (device, queue, in_tex) = pipeline.gpu_input_target(w, h).unwrap();
-        stab.stabilize_rgba16_to_wgpu_texture(
-            3_000_000,
-            150,
-            &mut src_gpu_path,
-            (w, h),
-            in_tex,
-            (w, h),
-            device,
-            queue,
-        )
-        .unwrap();
+        // 2. Direct GPU handoff path: Gyroflow wgpu -> WgpuTexture -> Colour wgpu -> CPU
+        {
+            let (device, queue, in_tex) = pipeline.gpu_input_target(w, h).unwrap();
+            stab.stabilize_wgpu_texture_to_wgpu_texture(
+                3_000_000,
+                150,
+                &src_tex,
+                (w, h),
+                in_tex,
+                (w, h),
+                device,
+                queue,
+            )
+            .unwrap();
+        }
         let mut out_gpu_path = Vec::new();
         pipeline
             .process_gpu_input_and_crop_rgba16(
@@ -635,7 +687,7 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(
             max_diff, 0,
-            "Direct WgpuBuffer handoff should match CPU handoff bit-for-bit, max_diff={max_diff}"
+            "Direct WgpuTexture handoff should match CPU handoff bit-for-bit, max_diff={max_diff}"
         );
     }
 
