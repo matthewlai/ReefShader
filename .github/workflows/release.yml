@@ -142,16 +142,16 @@ jobs:
 
       - name: Build and package macOS release
         if: runner.os == 'macOS'
-        run: ./scripts/build/macos.sh "${{ steps.meta.outputs.tag }}"
+        run: ./scripts/build_scripts/macos.sh "${{ steps.meta.outputs.tag }}"
 
       - name: Build and package Linux release
         if: runner.os == 'Linux'
-        run: ./scripts/build/linux.sh "${{ steps.meta.outputs.tag }}"
+        run: ./scripts/build_scripts/linux.sh "${{ steps.meta.outputs.tag }}"
 
       - name: Build and package Windows release
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\scripts\build\windows.ps1 -Tag "${{ steps.meta.outputs.tag }}"
+        run: .\scripts\build_scripts\windows.ps1 -Tag "${{ steps.meta.outputs.tag }}"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v7
