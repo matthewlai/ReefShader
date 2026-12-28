@@ -81,7 +81,11 @@ We have the camera record motion data, but NOT try to do the stabilisation. In p
 9. Convert to YUV420 and encode (accelerated encode).
 
 [1] He, K., Sun, J., & Tang, X. (2010). Single image haze removal using dark channel prior. IEEE transactions on pattern analysis and machine intelligence, 33(12), 2341-2353.
+
 [2] Drews, Paul, et al. "Transmission estimation in underwater single images." Proceedings of the IEEE international conference on computer vision workshops. 2013.
+
 [3] Drews, Paulo LJ, et al. "Underwater depth estimation and image restoration based on single images." IEEE computer graphics and applications 36.2 (2016): 24-35.
+
 [4] Ancuti, Codruta O., et al. "Color balance and fusion for underwater image enhancement." IEEE Transactions on image processing 27.1 (2017): 379-393.
+
 [5] Burt, Peter J., and Edward H. Adelson. "A multiresolution spline with application to image mosaics." ACM Transactions on Graphics (ToG) 2.4 (1983): 217-236.
