@@ -12,7 +12,13 @@ Available on macOS, Windows, and Linux. I can currently only test on macOS. Inst
 
 GPU-accelerated on all platforms supported by [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12).
 
-[Downloads](https://github.com/matthewlai/ReefShader/releases). Build instructions below.
+[Downloads](https://github.com/matthewlai/ReefShader/releases)
+
+> [!NOTE]
+> **MacOS** will refuse to run the program out of the box because it hasn't been signed with an Apple Developer identity (which requires paying them $100/year!).
+> Once you have tried opening it once, you can override it in System Settings -> Privacy & Security -> Security -> Open Anyway.
+
+Instructions for building from source below.
 
 ## Features
 
