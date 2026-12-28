@@ -2,7 +2,7 @@
 
 ## Problem 1: Colour Correction
 
-![Water absorption coefficient by wavelength](images/water_absorption.jpg)
+![Water absorption coefficient by wavelength](images/water_absorption.png)
 
 The most obvious problem with dive videos straight out of the camera is the heavy green/blue tint, as a result of water having [almost 10x higher attenuation coefficient for red than green and 100x compared to blue](https://en.wikipedia.org/wiki/Electromagnetic_absorption_by_water) (see above). Therefore, the deeper we go, the less red there will be in the illumination, which also means much less red being reflected by objects, to be captured by our camera.
 
