@@ -489,9 +489,9 @@ pub fn show_preview_panel(
                         vp_rect.right_bottom(),
                     );
                     ui.painter_at(vp_left)
-                        .image(orig_desat.id(), full_frame_rect, uv_full, surround_tint);
-                    ui.painter_at(vp_right)
                         .image(proc_desat.id(), full_frame_rect, uv_full, surround_tint);
+                    ui.painter_at(vp_right)
+                        .image(orig_desat.id(), full_frame_rect, uv_full, surround_tint);
                 }
 
                 let left_rect = Rect::from_min_max(
@@ -502,13 +502,13 @@ pub fn show_preview_panel(
                     Pos2::new(split_x, crop_window.top()),
                     crop_window.right_bottom(),
                 );
-                ui.painter_at(left_rect)
-                    .image(orig.id(), full_frame_rect, uv_full, Color32::WHITE);
-                let right_painter = ui.painter_at(right_rect);
-                right_painter.image(proc_tex.id(), full_frame_rect, uv_full, Color32::WHITE);
+                let left_painter = ui.painter_at(left_rect);
+                left_painter.image(proc_tex.id(), full_frame_rect, uv_full, Color32::WHITE);
                 if let Some((ov_tex, ov_rect)) = overlay_screen {
-                    right_painter.image(ov_tex.id(), ov_rect, uv_full, Color32::WHITE);
+                    left_painter.image(ov_tex.id(), ov_rect, uv_full, Color32::WHITE);
                 }
+                ui.painter_at(right_rect)
+                    .image(orig.id(), full_frame_rect, uv_full, Color32::WHITE);
 
                 // Divider line + handle
                 painter.line_segment(
@@ -536,12 +536,12 @@ pub fn show_preview_panel(
                 draw_corner_badge(
                     &painter,
                     crop_window.left_top() + Vec2::new(8.0, 8.0),
-                    "Original",
+                    "Processed",
                 );
                 draw_corner_badge_right(
                     &painter,
                     crop_window.right_top() + Vec2::new(-8.0, 8.0),
-                    "Processed",
+                    "Original",
                 );
             }
         }

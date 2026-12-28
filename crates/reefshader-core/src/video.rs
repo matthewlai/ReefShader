@@ -498,15 +498,15 @@ pub fn available_encoders() -> Vec<EncoderInfo> {
 }
 
 #[cfg(feature = "ffmpeg")]
-pub(crate) fn overlay_left_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
+pub(crate) fn overlay_right_half_rgba16(raw_src: &[u16], dst: &mut [u16], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
     let half_u16s = (w / 2) * 4;
     let row_u16s = w * 4;
     for y in 0..h {
         let row_start = y * row_u16s;
-        dst[row_start..row_start + half_u16s]
-            .copy_from_slice(&raw_src[row_start..row_start + half_u16s]);
+        dst[row_start + half_u16s..row_start + row_u16s]
+            .copy_from_slice(&raw_src[row_start + half_u16s..row_start + row_u16s]);
     }
 }
 
@@ -946,7 +946,7 @@ pub fn transcode_video_with_progress(
                     out_w,
                     out_h,
                 )?;
-                overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
+                overlay_right_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
             }
 
             if let Some(ov) = overlay.as_deref_mut() {

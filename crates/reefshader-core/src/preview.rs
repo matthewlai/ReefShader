@@ -777,7 +777,7 @@ pub fn export_snapshot_jpeg(
                 out_w,
                 out_h,
             )?;
-            crate::video::overlay_left_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
+            crate::video::overlay_right_half_rgba16(&raw_sbs_buf, &mut out_rgba_buf, out_w, out_h);
         }
     }
 
