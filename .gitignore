@@ -172,3 +172,4 @@ cython_debug/
 ReefShader.sublime-workspace
 
 .DS_Store
+doc/.DS_Store
