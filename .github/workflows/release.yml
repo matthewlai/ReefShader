@@ -195,6 +195,8 @@ jobs:
           fi
 
           gh release create "$TAG" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --title "ReefShader ${TAG}" \
             --generate-notes \
             ${DRAFT_FLAG}
