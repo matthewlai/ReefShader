@@ -1,10 +1,14 @@
-# ReefShader: Making Dive Videos Colourful Again
+![ReefShader Icon](./data/logo.png)
+
+---
+
+<p align="center" style="font-size: 1.5em">Making Dive Videos Colourful Again</p>
 
 ![Manta](doc/images/manta.jpg)
 
 Making action camera dive videos look good is hard. This app makes it easier by automating many of the post-processing steps that are required on underwater videos, that are hard to do with conventional video editors.
 
-Supports macOS, Windows, and Linux. I can currently only test on macOS. Instructions for other platforms are AI-generated. Let me know if they are wrong!
+Available on macOS, Windows, and Linux. I can currently only test on macOS. Instructions for other platforms are AI-generated. Let me know if they are wrong!
 
 GPU-accelerated on all platforms supported by [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12).
 

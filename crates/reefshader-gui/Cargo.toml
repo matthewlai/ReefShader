@@ -16,8 +16,12 @@ egui.workspace = true
 env_logger.workspace = true
 keyring.workspace = true
 log.workspace = true
+png.workspace = true
 reefshader-core = { path = "../reefshader-core" }
 reefshader-dive = { path = "../reefshader-dive" }
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
