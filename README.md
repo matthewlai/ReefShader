@@ -57,8 +57,8 @@ If you are buying a new action camera, I recommend DJI, as they have better low 
 ## Workspace Layout
 
 - `crates/reefshader-core`: Core processing pipeline (`wgpu` compute shaders, `gyroflow-core` stabilization, FFmpeg video I/O, interactive preview).
-- `crates/reefshader-cli`: Command-line interface (`reefshader`).
-- `crates/reefshader-gui`: Desktop GUI.
+- `crates/reefshader-cli`: Command-line interface (`reefshader-cli`).
+- `crates/reefshader-gui`: Desktop GUI (`reefshader`).
 
 ## Building
 
@@ -80,7 +80,7 @@ Install FFmpeg and `pkg-config` via Homebrew, then build with Cargo:
 ```bash
 brew install ffmpeg pkg-config
 cargo build --release --bin reefshader
-cargo build --release --bin reefshader-gui
+cargo build --release --bin reefshader-cli
 ```
 
 ### Linux (Ubuntu / Debian)
@@ -99,7 +99,7 @@ sudo apt-get install -y \
   mesa-vulkan-drivers
 
 cargo build --release --bin reefshader
-cargo build --release --bin reefshader-gui
+cargo build --release --bin reefshader-cli
 ```
 
 `mesa-vulkan-drivers` provides both hardware Vulkan drivers (for Intel/AMD GPUs) and Mesa **Lavapipe**, a CPU software Vulkan implementation.
@@ -116,7 +116,7 @@ $env:FFMPEG_DIR = "C:\ffmpeg"
 $env:PATH = "C:\ffmpeg\bin;$env:PATH"
 
 cargo build --release --bin reefshader
-cargo build --release --bin reefshader-gui
+cargo build --release --bin reefshader-cli
 ```
 
 Keep `C:\ffmpeg\bin` on your `PATH` (or copy the FFmpeg `.dll` files next to the compiled `.exe`) when running the binaries.
@@ -124,16 +124,16 @@ Keep `C:\ffmpeg\bin` on your `PATH` (or copy the FFmpeg `.dll` files next to the
 ## Usage (GUI)
 
 ```bash
-cargo run --release --bin reefshader-gui
+cargo run --release --bin reefshader
 ```
 
 ## Usage (CLI)
 
 ```bash
-cargo run --bin reefshader -- --input dive.mp4 --output dive_corrected.mp4
+cargo run --bin reefshader-cli -- --input dive.mp4 --output dive_corrected.mp4
 ```
 
-Run `cargo run --bin reefshader -- --help` for all options.
+Run `cargo run --bin reefshader-cli -- --help` for all options.
 
 ## Acknowledgements
 

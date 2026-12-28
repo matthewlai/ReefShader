@@ -141,7 +141,7 @@ jobs:
           workspaces: ReefShader
 
       - name: Build release binaries
-        run: cargo build --release --bin reefshader --bin reefshader-gui
+        run: cargo build --release --bin reefshader --bin reefshader-cli
 
       - name: Package macOS release bundle
         if: runner.os == 'macOS'
@@ -154,8 +154,8 @@ jobs:
           APP="${STAGE}/ReefShader.app"
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks"
 
-          cp target/release/reefshader-gui "${APP}/Contents/MacOS/reefshader-gui"
           cp target/release/reefshader "${APP}/Contents/MacOS/reefshader"
+          cp target/release/reefshader-cli "${APP}/Contents/MacOS/reefshader-cli"
           cp README.md LICENSE "${STAGE}/"
 
           cat > "${APP}/Contents/Info.plist" <<EOF
@@ -176,7 +176,7 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>
-            <string>reefshader-gui</string>
+            <string>reefshader</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
             <key>NSHighResolutionCapable</key>
@@ -187,25 +187,25 @@ jobs:
           plutil -lint "${APP}/Contents/Info.plist"
 
           dylibbundler -of -b \
-            -x "${APP}/Contents/MacOS/reefshader-gui" \
             -x "${APP}/Contents/MacOS/reefshader" \
+            -x "${APP}/Contents/MacOS/reefshader-cli" \
             -d "${APP}/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
 
           # Re-sign all modified Mach-O binaries ad-hoc (required on Apple Silicon).
           find "${APP}/Contents/Frameworks" -type f -name '*.dylib' -exec codesign --force --sign - {} \;
+          codesign --force --sign - "${APP}/Contents/MacOS/reefshader-cli"
           codesign --force --sign - "${APP}/Contents/MacOS/reefshader"
-          codesign --force --sign - "${APP}/Contents/MacOS/reefshader-gui"
           codesign --force --deep --sign - "${APP}"
 
           # Verify no Homebrew or /usr/local paths remain.
-          if otool -L "${APP}/Contents/MacOS/reefshader" "${APP}/Contents/MacOS/reefshader-gui" "${APP}/Contents/Frameworks/"*.dylib | grep -E '(/opt/homebrew|/usr/local)'; then
+          if otool -L "${APP}/Contents/MacOS/reefshader" "${APP}/Contents/MacOS/reefshader-cli" "${APP}/Contents/Frameworks/"*.dylib | grep -E '(/opt/homebrew|/usr/local)'; then
             echo "ERROR: Unbundled Homebrew/local dylib references remain!" >&2
             exit 1
           fi
 
           # Smoke-test CLI binary from bundle.
-          "${APP}/Contents/MacOS/reefshader" --help > /dev/null
+          "${APP}/Contents/MacOS/reefshader-cli" --help > /dev/null
 
           (cd dist && zip -ry "reefshader-${TAG}-macos-arm64.zip" "reefshader-${TAG}-macos-arm64")
 
@@ -219,7 +219,7 @@ jobs:
           mkdir -p "${STAGE}/bin" "${STAGE}/lib"
 
           cp target/release/reefshader "${STAGE}/bin/reefshader"
-          cp target/release/reefshader-gui "${STAGE}/bin/reefshader-gui"
+          cp target/release/reefshader-cli "${STAGE}/bin/reefshader-cli"
           cp README.md LICENSE "${STAGE}/"
 
           # Exclude core system, C/C++ runtime, display, audio, and GPU driver libraries
@@ -242,7 +242,7 @@ jobs:
           }
 
           copy_deps "${STAGE}/bin/reefshader"
-          copy_deps "${STAGE}/bin/reefshader-gui"
+          copy_deps "${STAGE}/bin/reefshader-cli"
 
           # Iterate until transitive non-system dependencies converge.
           prev_count=0
@@ -258,18 +258,18 @@ jobs:
           done
 
           patchelf --set-rpath '$ORIGIN/../lib' "${STAGE}/bin/reefshader"
-          patchelf --set-rpath '$ORIGIN/../lib' "${STAGE}/bin/reefshader-gui"
+          patchelf --set-rpath '$ORIGIN/../lib' "${STAGE}/bin/reefshader-cli"
           for so in "${STAGE}/lib"/*; do
             [ -f "$so" ] && patchelf --set-rpath '$ORIGIN' "$so"
           done
 
           # Verify all shared libraries resolve and smoke-test CLI.
-          if ldd "${STAGE}/bin/reefshader" "${STAGE}/bin/reefshader-gui" | grep -q 'not found'; then
-            ldd "${STAGE}/bin/reefshader" "${STAGE}/bin/reefshader-gui"
+          if ldd "${STAGE}/bin/reefshader" "${STAGE}/bin/reefshader-cli" | grep -q 'not found'; then
+            ldd "${STAGE}/bin/reefshader" "${STAGE}/bin/reefshader-cli"
             echo "ERROR: Missing shared library in Linux bundle!" >&2
             exit 1
           fi
-          "${STAGE}/bin/reefshader" --help > /dev/null
+          "${STAGE}/bin/reefshader-cli" --help > /dev/null
 
           tar -C dist -czf "dist/reefshader-${TAG}-linux-x86_64.tar.gz" "reefshader-${TAG}-linux-x86_64"
 
@@ -284,7 +284,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           Copy-Item "target\release\reefshader.exe" "$stage\"
-          Copy-Item "target\release\reefshader-gui.exe" "$stage\"
+          Copy-Item "target\release\reefshader-cli.exe" "$stage\"
           Copy-Item "C:\ffmpeg\bin\*.dll" "$stage\"
           Copy-Item "README.md", "LICENSE" "$stage\"
 
@@ -292,9 +292,9 @@ jobs:
           $savedPath = $env:PATH
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne 'C:\ffmpeg\bin' }) -join ';'
           try {
-            & "$stage\reefshader.exe" --help | Out-Null
+            & "$stage\reefshader-cli.exe" --help | Out-Null
             if ($LASTEXITCODE -ne 0) {
-              throw "reefshader.exe --help failed with exit code $LASTEXITCODE"
+              throw "reefshader-cli.exe --help failed with exit code $LASTEXITCODE"
             }
           } finally {
             $env:PATH = $savedPath
@@ -305,7 +305,7 @@ jobs:
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.name }}
+          name: reefshader-${{ matrix.name }}
           path: |
             ReefShader/dist/reefshader-*.zip
             ReefShader/dist/reefshader-*.tar.gz
@@ -319,7 +319,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: release-*
+          pattern: reefshader-*
           merge-multiple: true
           path: dist
 

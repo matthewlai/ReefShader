@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "reefshader-gui"
+name = "reefshader"
 path = "src/main.rs"
 
 [dependencies]

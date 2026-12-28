@@ -11,7 +11,7 @@ use reefshader_core::overlay::parse_tz_offset_mins;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "reefshader",
+    name = "reefshader-cli",
     version,
     about = "Underwater diving video colour correction and refraction-aware stabilization"
 )]
