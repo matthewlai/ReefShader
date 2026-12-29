@@ -78,11 +78,10 @@ If you are buying a new action camera, I recommend DJI, as they have better low 
 ### Prerequisites (All Platforms)
 
 1. Install the stable [Rust toolchain](https://rustup.rs/).
-2. Clone `ReefShader` and the `wgpu_input` branch of `matthewlai/gyroflow` into sibling directories (currently required by the local `gyroflow-core` path dependency in `Cargo.toml`):
+2. Clone the repository:
 
 ```bash
 git clone https://github.com/matthewlai/ReefShader.git
-git clone -b wgpu_input https://github.com/matthewlai/gyroflow.git
 cd ReefShader
 ```
 

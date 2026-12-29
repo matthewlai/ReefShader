@@ -26,7 +26,7 @@ epaint_default_fonts = "0.38"
 fast_image_resize = { version = "5", features = ["rayon"] }
 ffmpeg-next = "9.1"
 git2 = { version = "0.20", default-features = false, features = ["https"] }
-gyroflow-core = { path = "../gyroflow/src/core" }
+gyroflow-core = { git = "https://github.com/gyroflow/gyroflow.git", rev = "8236a3b95c6c87c94b3e2faf8514460b6f24b002" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service"] }
 log = "0.4"

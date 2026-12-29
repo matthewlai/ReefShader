@@ -35,15 +35,10 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
 
-    defaults:
-      run:
-        working-directory: ReefShader
-
     steps:
       - name: Determine release tag
         id: meta
         shell: bash
-        working-directory: .
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
@@ -56,17 +51,8 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout ReefShader
+      - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          path: ReefShader
-
-      - name: Checkout gyroflow (wgpu_input)
-        uses: actions/checkout@v7
-        with:
-          repository: matthewlai/gyroflow
-          ref: wgpu_input
-          path: gyroflow
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
@@ -137,8 +123,6 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ReefShader
 
       - name: Build and package macOS release
         if: runner.os == 'macOS'
@@ -158,8 +142,8 @@ jobs:
         with:
           name: reefshader-${{ matrix.name }}
           path: |
-            ReefShader/dist/reefshader-*.zip
-            ReefShader/dist/reefshader-*.tar.gz
+            dist/reefshader-*.zip
+            dist/reefshader-*.tar.gz
 
   publish:
     name: Publish GitHub Release

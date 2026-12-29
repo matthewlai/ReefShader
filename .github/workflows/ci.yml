@@ -25,22 +25,9 @@ jobs:
             os: windows-latest
             bin_ext: ".exe"
 
-    defaults:
-      run:
-        working-directory: ReefShader
-
     steps:
-      - name: Checkout ReefShader
+      - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          path: ReefShader
-
-      - name: Checkout gyroflow (wgpu_input)
-        uses: actions/checkout@v7
-        with:
-          repository: matthewlai/gyroflow
-          ref: wgpu_input
-          path: gyroflow
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
@@ -111,8 +98,6 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ReefShader
 
       - name: Check workspace
         run: cargo check --release --workspace --all-targets
@@ -127,4 +112,4 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reefshader-cli-${{ matrix.name }}
-          path: ReefShader/target/release/reefshader-cli${{ matrix.bin_ext }}
+          path: target/release/reefshader-cli${{ matrix.bin_ext }}
